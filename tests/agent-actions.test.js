@@ -62,3 +62,42 @@ test("eventBus GetFromPool and Refresh work and are removed on unload", async ()
     assert.equal(plugin.eventBus.handlers.GetFromPool, undefined);
     assert.equal(plugin.eventBus.handlers.Refresh, undefined);
 });
+
+function stubEventBus(plugin) {
+    plugin.eventBus = {
+        handlers: {},
+        on(name, handler) { this.handlers[name] = handler; },
+        off(name, handler) { if (this.handlers[name] === handler) delete this.handlers[name]; }
+    };
+}
+
+test("agent capabilities register through the host addAgentCapability API", async () => {
+    const plugin = makePlugin();
+    stubEventBus(plugin);
+    const registered = [];
+    plugin.addAgentCapability = (action) => {
+        registered.push(action);
+        return `plugin/frontend/siyuan-plugin-zotero-notes/${action.name}`;
+    };
+    plugin.registerAgentActions();
+    assert.deepEqual(registered.map((action) => action.name).sort(), ["ensure_papers", "refresh_library", "translate_paper", "write_documents"]);
+    assert.equal(registered.every((action) => typeof action.handler === "function" && action.description && action.title), true);
+    assert.equal(plugin.agentCapabilityIds.length, 4);
+    const translate = registered.find((action) => action.name === "translate_paper");
+    assert.deepEqual(translate.inputSchema.properties.mode.enum, ["mono", "dual"]);
+    assert.equal(registered.some((action) => action.name === "addAgentAction"), false);
+});
+
+test("agent capability registration never throws when the host API is missing or rejects", async () => {
+    const missing = makePlugin();
+    stubEventBus(missing);
+    missing.registerAgentActions();
+    assert.deepEqual(missing.agentCapabilityIds, []);
+
+    const rejecting = makePlugin();
+    stubEventBus(rejecting);
+    rejecting.addAgentCapability = () => { throw new Error("host rejected capability"); };
+    rejecting.registerAgentActions();
+    assert.deepEqual(rejecting.agentCapabilityIds, []);
+    assert.equal(typeof rejecting.eventBus.handlers.GetFromPool, "function");
+});
