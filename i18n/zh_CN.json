@@ -37,6 +37,7 @@
   "cached": "缓存",
   "stale": "已从 Zotero 移除",
   "selectNotebook": "请先在插件设置中选择笔记本。",
+  "noAnnotations": "未找到 PDF 标注。",
   "connectionSuccess": "Zotero 10+ 连接成功。",
   "connectionFailed": "无法连接 Zotero 10+，请启动 Zotero 并在设置 → 高级中允许其他应用通信。",
   "importSuccess": "文库导入完成",

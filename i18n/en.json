@@ -37,6 +37,7 @@
   "cached": "Cached",
   "stale": "Removed from Zotero",
   "selectNotebook": "Select a notebook in the plugin settings first.",
+  "noAnnotations": "No PDF annotations found.",
   "connectionSuccess": "Connected to Zotero 10+.",
   "connectionFailed": "Cannot connect to Zotero 10+. Start Zotero and allow other applications to communicate with it in Settings → Advanced.",
   "importSuccess": "Library imported",
