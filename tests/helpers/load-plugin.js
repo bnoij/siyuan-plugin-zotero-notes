@@ -3,6 +3,7 @@ const Module = require("module");
 const originalLoad = Module._load;
 const openedDocuments = [];
 const dialogInstances = [];
+const menuInstances = [];
 let activeEditor = null;
 function dialogElement() {
     return {
@@ -29,6 +30,16 @@ Module._load = function (request, parent, isMain) {
                 destroy() { this.options.destroyCallback?.(); }
             },
             Setting: class {},
+            Menu: class {
+                constructor(id) {
+                    this.id = id;
+                    this.items = [];
+                    this.opened = [];
+                    menuInstances.push(this);
+                }
+                addItem(item) { this.items.push(item); }
+                open(position) { this.opened.push(position); }
+            },
             showMessage: () => {},
             openTab: async (options) => openedDocuments.push(options),
             getActiveEditor: () => activeEditor
@@ -88,4 +99,4 @@ function stubRemote(plugin, { items = [remoteItem()], collections = [remoteColle
     plugin.fetchAll = async (path) => path.includes("collections") ? collections : items;
 }
 
-module.exports = { makePlugin, remoteItem, remoteCollection, stubRemote, openedDocuments, dialogInstances, PluginClass, setActiveEditor: (editor) => { activeEditor = editor; } };
+module.exports = { makePlugin, remoteItem, remoteCollection, stubRemote, openedDocuments, dialogInstances, menuInstances, PluginClass, setActiveEditor: (editor) => { activeEditor = editor; } };
