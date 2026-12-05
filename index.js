@@ -91,6 +91,7 @@ const FALLBACK = {
     cached: "缓存",
     stale: "已从 Zotero 移除",
     selectNotebook: "请先在插件设置中选择笔记本。",
+    noAnnotations: "未找到 PDF 标注。",
     connectionSuccess: "Zotero 10+ 连接成功。",
     connectionFailed: "无法连接 Zotero 10+，请启动 Zotero 并在设置 → 高级中允许其他应用通信。",
     noteCreated: "论文文档和 Note 已创建。",
@@ -1131,7 +1132,8 @@ class ZoteroNotesPlugin extends Plugin {
     async refreshLibrary(notify) {
         if (this.refreshing) return;
         this.refreshing = true;
-        this.renderStatus(this.t("loading"));
+        if (this.refreshButton) this.refreshButton.dataset.busy = "true";
+        this.renderStatus(this.t("loading"), "loading");
         try {
             const probe = await this.zoteroPage(`${USER_PREFIX}/items?limit=1`);
             if (!probe.serverID) throw new Error("Zotero 10+ is required; Zotero-Server-ID is missing.");
@@ -1170,14 +1172,16 @@ class ZoteroNotesPlugin extends Plugin {
                 });
             }
             this.render();
+            this.flashStatus("success");
             if (notify) showMessage(`${this.t("importSuccess")}: ${this.library.items.length}`);
         } catch (error) {
             if (error.name !== "AbortError") {
-                this.renderStatus(errorMessage(error));
+                this.renderStatus(errorMessage(error), "error");
                 if (notify) showMessage(`${this.t("connectionFailed")} ${errorMessage(error)}`, 8000);
             }
         } finally {
             this.refreshing = false;
+            if (this.refreshButton) delete this.refreshButton.dataset.busy;
         }
     }
 
@@ -1442,6 +1446,7 @@ class ZoteroNotesPlugin extends Plugin {
         refresh.title = this.t("refresh");
         refresh.setAttribute("aria-label", this.t("refresh"));
         refresh.addEventListener("click", () => this.refreshLibrary(true));
+        this.refreshButton = refresh;
         toolbar.append(this.searchInput, refresh);
         this.statusElement = element("div", "siyuan-plugin-zotero-notes__status");
         this.statusElement.setAttribute("role", "status");
@@ -1450,14 +1455,58 @@ class ZoteroNotesPlugin extends Plugin {
         this.dockElement.append(root);
     }
 
-    renderStatus(message) {
-        if (this.statusElement) this.statusElement.textContent = message;
+    renderStatus(message, state = "idle") {
+        if (!this.statusElement) return;
+        this.statusElement.dataset.state = state;
+        this.statusElement.textContent = message;
+    }
+
+    flashStatus(state, duration = 1800) {
+        if (!this.statusElement) return;
+        this.statusElement.dataset.state = state;
+        clearTimeout(this.statusTimer);
+        this.statusTimer = setTimeout(() => {
+            if (this.statusElement) this.statusElement.dataset.state = "ready";
+        }, duration);
+    }
+
+    markItemRow(itemKey, state) {
+        if (!this.treeElement) return;
+        const selector = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+            ? `.siyuan-plugin-zotero-notes__item[data-item-key="${CSS.escape(itemKey)}"]`
+            : `.siyuan-plugin-zotero-notes__item[data-item-key="${itemKey}"]`;
+        const row = this.treeElement.querySelector(selector);
+        if (!row) return;
+        if (state === "idle") {
+            clearTimeout(row.zoteroStateTimer);
+            delete row.dataset.state;
+            return;
+        }
+        row.dataset.state = state;
+        if (state === "busy") return;
+        clearTimeout(row.zoteroStateTimer);
+        row.zoteroStateTimer = setTimeout(() => { delete row.dataset.state; }, 1800);
+    }
+
+    async trackItemAction(itemKey, operation) {
+        this.markItemRow(itemKey, "busy");
+        try {
+            const result = await operation();
+            const status = result && typeof result === "object" ? result.status : undefined;
+            if (status === "failed") this.markItemRow(itemKey, "error");
+            else if (status === "aborted" || status === "cancelled") this.markItemRow(itemKey, "idle");
+            else this.markItemRow(itemKey, "success");
+            return result;
+        } catch (error) {
+            this.markItemRow(itemKey, "error");
+            throw error;
+        }
     }
 
     render() {
         if (!this.treeElement) return;
         const cacheSuffix = this.library.importedAt && !this.library.serverID ? ` · ${this.t("cached")}` : "";
-        this.renderStatus(`${this.library.items.length} ${this.t("ready")}${cacheSuffix}`);
+        this.renderStatus(`${this.library.items.length} ${this.t("ready")}${cacheSuffix}`, "ready");
         this.renderTree();
     }
 
@@ -1560,14 +1609,14 @@ class ZoteroNotesPlugin extends Plugin {
             icon: "#zoteroNotesIconNote",
             label: recovering ? "恢复 Note" : binding ? this.t("openNote") : this.t("newNote"),
             title: recovering ? "恢复缺失的 Note" : binding ? this.t("openNote") : this.t("newNote"),
-            onClick: () => this.enqueue(() => this.createOrOpen(item))
+            onClick: () => this.enqueue(() => this.trackItemAction(item.key, () => this.createOrOpen(item)))
         };
         return {
             primary,
             secondary: [
-                { icon: "#zoteroNotesIconRefresh", label: this.t("refreshMetadata"), disabled: !binding, onClick: () => this.enqueue(() => this.refreshMetadata(item)) },
-                { icon: "#zoteroNotesIconUpload", label: this.t("syncNote"), disabled: !binding?.noteDocId, onClick: () => this.enqueue(() => this.previewNoteSync(item)) },
-                { icon: "#zoteroNotesIconNote", label: this.t("importAnnotations"), disabled: !binding?.noteDocId, onClick: () => this.enqueue(() => this.importAnnotations(item)) },
+                { icon: "#zoteroNotesIconRefresh", label: this.t("refreshMetadata"), disabled: !binding, onClick: () => this.enqueue(() => this.trackItemAction(item.key, () => this.refreshMetadata(item))) },
+                { icon: "#zoteroNotesIconUpload", label: this.t("syncNote"), disabled: !binding?.noteDocId, onClick: () => this.enqueue(() => this.trackItemAction(item.key, () => this.previewNoteSync(item))) },
+                { icon: "#zoteroNotesIconNote", label: this.t("importAnnotations"), disabled: !binding?.noteDocId, onClick: () => this.enqueue(() => this.trackItemAction(item.key, () => this.importAnnotations(item))) },
                 { icon: "#zoteroNotesIconRefresh", label: "翻译 / Translate", disabled: !binding?.noteDocId, onClick: () => this.openTranslationDialog(item) },
                 { icon: "#zoteroNotesIconZotero", label: this.t("openZotero"), disabled: false, onClick: () => window.open(`zotero://select/library/items/${item.key}`) }
             ]
@@ -1588,6 +1637,7 @@ class ZoteroNotesPlugin extends Plugin {
         const binding = this.bindings[this.bindingKey(item.key)];
         const row = element("li", "siyuan-plugin-zotero-notes__item");
         row.setAttribute("role", "treeitem");
+        row.dataset.itemKey = item.key;
         const text = element("div", "siyuan-plugin-zotero-notes__item-text");
         const title = element("button", "siyuan-plugin-zotero-notes__title", itemTitle(item));
         title.title = itemTitle(item);
@@ -1877,7 +1927,7 @@ class ZoteroNotesPlugin extends Plugin {
         if (!this.settings.notebook) {
             showMessage(this.t("selectNotebook"));
             this.openSetting();
-            return;
+            return { status: "failed" };
         }
         const binding = existing || {
             serverID: this.library.serverID,
@@ -2284,11 +2334,19 @@ class ZoteroNotesPlugin extends Plugin {
         const markdown = prepareNoteMarkdown(rawMarkdown);
         const converted = await this.request("/api/lute/md2html", { markdown, mode: "" });
         const sanitized = await this.sanitizeNoteHTML(converted?.html || "");
+        return new Promise((resolve) => {
+        let settled = false;
+        const settle = (status) => {
+            if (settled) return;
+            settled = true;
+            resolve({ status });
+        };
         const dialog = new Dialog({
             title: this.t("syncPreview"),
             content: `<div class="b3-dialog__content"><p>${this.t("syncPreviewTip")}</p><div class="b3-typography siyuan-plugin-zotero-notes__render"></div><div class="siyuan-plugin-zotero-notes__warnings"></div><div class="siyuan-plugin-zotero-notes__losses"></div></div><div class="b3-dialog__action"><button class="b3-button b3-button--cancel"></button><div class="fn__space"></div><button class="b3-button b3-button--text"></button></div>`,
             width: "720px",
-            height: "620px"
+            height: "620px",
+            destroyCallback: () => settle("cancelled")
         });
         this.prepareDialog(dialog);
         const render = dialog.element.querySelector(".siyuan-plugin-zotero-notes__render");
@@ -2317,14 +2375,17 @@ class ZoteroNotesPlugin extends Plugin {
                 await this.syncNote(item, binding, sanitized.html);
                 binding.noteHash = stableHash(markdown);
                 await this.saveBinding(binding);
+                settle("synced");
                 dialog.destroy();
                 showMessage(this.t("syncSuccess"));
             } catch (error) {
                 if (error.status === 412) showMessage(this.t("syncConflict"), 8000);
                 else showMessage(`${this.t("operationFailed")}: ${errorMessage(error)}`, 8000);
+                settle("failed");
             } finally {
                 buttons[1].disabled = false;
             }
+        });
         });
     }
 
@@ -3329,7 +3390,10 @@ class ZoteroNotesPlugin extends Plugin {
         if (!binding?.noteDocId) throw new Error(this.t("openParentFirst"));
         return this.withExclusiveLock(`${PLUGIN_NAME}:annotations:${binding.noteDocId}`, async () => {
             const annotations = await this.fetchAnnotations(item);
-            if (!annotations.length) return;
+            if (!annotations.length) {
+                showMessage(this.t("noAnnotations"));
+                return { status: "aborted" };
+            }
             const markdown = `{{{row\n## PDF 标注\n\n${this.annotationMarkdown(annotations)}\n}}}`;
             const rows = await this.request("/api/query/sql", {
                 stmt: `SELECT a.block_id FROM attributes a JOIN blocks b ON a.block_id = b.id WHERE a.name = '${ATTR_ANNOTATIONS}' AND b.root_id = '${binding.noteDocId}' LIMIT 1`
