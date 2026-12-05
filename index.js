@@ -585,9 +585,57 @@ class ZoteroNotesPlugin extends Plugin {
         }
     }
 
+    registerAgentCapability(action) {
+        const name = cleanText(action?.name);
+        const description = cleanText(action?.description);
+        if (!name || !description || typeof action?.handler !== "function") return "";
+        try {
+            if (typeof this.addAgentCapability === "function") {
+                return this.addAgentCapability({
+                    name,
+                    title: action.title || name,
+                    description,
+                    inputSchema: action.inputSchema,
+                    outputSchema: action.outputSchema,
+                    handler: action.handler
+                }) || "";
+            }
+            if (typeof this.addAgentAction === "function") {
+                return this.addAgentAction({ name, description, handler: action.handler }) || "";
+            }
+        } catch (error) {
+            console.warn(`Zotero agent capability ${name} registration failed`, errorMessage(error));
+        }
+        return "";
+    }
+
     registerAgentActions() {
-        this.addAgentAction({
+        this.agentCapabilityIds = [
+            this.registerAgentCapability({
             name: "ensure_papers",
+            title: "Ensure Zotero papers",
+            inputSchema: {
+                type: "object",
+                properties: {
+                    papers: {
+                        type: "array",
+                        maxItems: 50,
+                        items: {
+                            type: "object",
+                            properties: {
+                                title: { type: "string" },
+                                doi: { type: "string" },
+                                arxiv_id: { type: "string" },
+                                url: { type: "string" },
+                                creators: { type: "array", items: { type: "object" } },
+                                tags: { type: "array", items: { type: "string" } }
+                            },
+                            required: ["title"]
+                        }
+                    }
+                },
+                required: ["papers"]
+            },
             description: "Ensure Zotero items and linked SiYuan paper documents exist. Args: {papers:[{title,doi,arxiv_id,creators,tags,url}]}",
             handler: async (args) => {
                 if (!Array.isArray(args?.papers) || args.papers.length > 50) return { error: "papers must be an array of at most 50 items" };
@@ -598,9 +646,31 @@ class ZoteroNotesPlugin extends Plugin {
                     return { error: errorMessage(error) };
                 }
             }
-        });
-        this.addAgentAction({
+            }),
+            this.registerAgentCapability({
             name: "write_documents",
+            title: "Write research documents",
+            inputSchema: {
+                type: "object",
+                properties: {
+                    documents: {
+                        type: "array",
+                        maxItems: 50,
+                        items: {
+                            type: "object",
+                            properties: {
+                                docId: { type: "string" },
+                                path: { type: "string" },
+                                content: { type: "string" },
+                                expectedHash: { type: ["string", "null"] },
+                                onConflict: { type: "string", enum: ["report", "overwrite"] }
+                            },
+                            required: ["content"]
+                        }
+                    }
+                },
+                required: ["documents"]
+            },
             description: "Write Markdown documents with conflict protection. Args: {documents:[{path,content,expectedHash,onConflict}]}",
             handler: async (args) => {
                 if (!Array.isArray(args?.documents) || args.documents.length > 50) return { error: "documents must be an array of at most 50 items" };
@@ -615,9 +685,11 @@ class ZoteroNotesPlugin extends Plugin {
                     return { error: errorMessage(error) };
                 }
             }
-        });
-        this.addAgentAction({
+            }),
+            this.registerAgentCapability({
             name: "refresh_library",
+            title: "Refresh Zotero library",
+            inputSchema: { type: "object", properties: {} },
             description: "Refresh the Zotero library cache and return the item count",
             handler: async () => {
                 try {
@@ -627,9 +699,18 @@ class ZoteroNotesPlugin extends Plugin {
                     return { error: errorMessage(error) };
                 }
             }
-        });
-        this.addAgentAction({
+            }),
+            this.registerAgentCapability({
             name: "translate_paper",
+            title: "Translate paper PDF",
+            inputSchema: {
+                type: "object",
+                properties: {
+                    itemKey: { type: "string" },
+                    mode: { type: "string", enum: ["mono", "dual"] }
+                },
+                required: ["itemKey", "mode"]
+            },
             description: "Translate a paper PDF using an existing pdf2zh executable. Args: {itemKey,mode:'mono'|'dual'}",
             handler: async (args) => {
                 if (typeof args?.itemKey !== "string" || !["mono", "dual"].includes(args.mode)) return { error: "itemKey and mode are required" };
@@ -648,7 +729,11 @@ class ZoteroNotesPlugin extends Plugin {
                     return { error: errorMessage(error) };
                 }
             }
-        });
+            })
+        ].filter(Boolean);
+        if (!this.agentCapabilityIds.length) {
+            console.info("Zotero 笔记：当前思源版本未提供智能体能力注册接口，已跳过 Agent Action。");
+        }
         const getFromPool = (event) => {
             if (typeof event?.detail?.triggerFn !== "function") return;
             const items = this.library.items.slice(0, 200).map((item) => ({ key: item.key, title: itemTitle(item), authors: itemAuthors(item), year: itemYear(item) }));
@@ -1072,7 +1157,7 @@ class ZoteroNotesPlugin extends Plugin {
                 });
             }
             this.render();
-            if (notify) showMessage(`${this.t("importSuccess")}: ${items.length}`);
+            if (notify) showMessage(`${this.t("importSuccess")}: ${this.library.items.length}`);
         } catch (error) {
             if (error.name !== "AbortError") {
                 this.renderStatus(errorMessage(error));

@@ -132,6 +132,23 @@ test("full sync mode bypasses the versions diff", async () => {
     assert.deepEqual(plugin.library.items.map((item) => item.key), ["A"]);
 });
 
+test("refresh with notification reports the imported count without rendering an error", async () => {
+    const statuses = [];
+    const plugin = makePlugin({
+        saveData: async () => {},
+        loadData: async () => ({}),
+        renderStatus: (text) => statuses.push(String(text))
+    });
+    plugin.settings.syncMode = "full";
+    plugin.library = PluginClass.composeLibraryFromObjects("server", { A: versionedItem("A", 1) }, {}, 0);
+    plugin.fetchAll = async (path) => path.includes("collections") ? [] : [versionedItem("A", 1), versionedItem("B", 1)];
+    plugin.zoteroPage = async () => ({ data: [], response: new Headers(), serverID: "server" });
+    await plugin.refreshLibrary(true);
+    assert.deepEqual(plugin.library.items.map((item) => item.key).sort(), ["A", "B"]);
+    assert.equal(statuses.some((text) => /not defined/.test(text)), false);
+    assert.equal(statuses.length, 1);
+});
+
 test("a different Zotero server forces a full refresh", async () => {
     const plugin = makePlugin({
         saveData: async () => {},
