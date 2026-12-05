@@ -521,10 +521,23 @@ class ZoteroNotesPlugin extends Plugin {
         menu.addItem({ icon: "iconSettings", label: this.t("settings"), click: () => this.openSetting() });
     }
 
+    openMenuAt(build, event) {
+        const position = { x: event?.clientX || 0, y: event?.clientY || 0 };
+        // 思源在同一次点击事件的后续阶段会关闭当前菜单（removeImmediately 会清空菜单项），
+        // 而 Menu 构造函数本身又会先移除旧菜单；因此必须把「创建 + 填充 + 打开」
+        // 整体延后到事件派发结束之后，否则菜单项会被清空、菜单不会显示。
+        setTimeout(() => {
+            const menu = build();
+            if (menu) menu.open(position);
+        }, 0);
+    }
+
     openMainMenu(event) {
-        const menu = new Menu("zotero-notes-main-menu");
-        this.populateMainMenu(menu);
-        menu.open({ x: event?.clientX || 0, y: event?.clientY || 0 });
+        this.openMenuAt(() => {
+            const menu = new Menu("zotero-notes-main-menu");
+            this.populateMainMenu(menu);
+            return menu;
+        }, event);
     }
 
     registerDocumentMenus() {
@@ -1562,11 +1575,13 @@ class ZoteroNotesPlugin extends Plugin {
     }
 
     openItemOverflow(event, model) {
-        const menu = new Menu("zotero-notes-item-menu");
-        for (const action of model.secondary) {
-            menu.addItem({ icon: "iconPlugin", label: action.label, disabled: action.disabled, click: action.onClick });
-        }
-        menu.open({ x: event?.clientX || 0, y: event?.clientY || 0 });
+        this.openMenuAt(() => {
+            const menu = new Menu("zotero-notes-item-menu");
+            for (const action of model.secondary) {
+                menu.addItem({ icon: "iconPlugin", label: action.label, disabled: action.disabled, click: action.onClick });
+            }
+            return menu;
+        }, event);
     }
 
     renderItem(item) {
