@@ -53,6 +53,7 @@ const DEFAULT_SETTINGS = {
     citeKeyFormat: "",
     paperLibraries: ["文献数据库"],
     defaultPaperLibrary: "文献数据库",
+    lastIntakeTime: "",
     onboardingCompleted: false
 };
 const FALLBACK = {
@@ -102,6 +103,10 @@ const FALLBACK = {
     moveToLibrary: "移动到文献库",
     projectColumn: "所属项目",
     noteColumn: "备注",
+    intakeTitle: "一键入库新文献",
+    intakeConfirm: "入库",
+    intakeNone: "没有新的文献需要入库。",
+    intakeDone: "已入库",
     connectionSuccess: "Zotero 10+ 连接成功。",
     connectionFailed: "无法连接 Zotero 10+，请启动 Zotero 并在设置 → 高级中允许其他应用通信。",
     noteCreated: "论文文档和 Note 已创建。",
@@ -528,6 +533,7 @@ class ZoteroNotesPlugin extends Plugin {
         menu.addItem({ icon: "iconList", label: "统一多页引用 / Connected citations", click: () => this.enqueue(() => this.syncCurrentCitationTree()) });
         menu.addItem({ icon: "iconDatabase", label: "文献数据库 / Paper database", click: () => this.enqueue(() => this.openPaperDatabase()) });
         menu.addItem({ icon: "iconFolder", label: this.t("libraryManager"), click: () => this.openLibraryManager() });
+        menu.addItem({ icon: "iconDownload", label: this.t("intakeTitle"), click: () => this.enqueue(() => this.intakeNewPapers()) });
         menu.addItem({ icon: "iconUpload", label: "导入文献 / Import papers", click: () => this.openImportDialog() });
         menu.addItem({ icon: "iconSearch", label: "检索 / PDF 导入", click: () => this.openAdvancedImportDialog() });
         menu.addItem({ icon: "iconSettings", label: this.t("settings"), click: () => this.openSetting() });
@@ -839,6 +845,7 @@ class ZoteroNotesPlugin extends Plugin {
         const libraryNames = Array.isArray(merged.paperLibraries) ? merged.paperLibraries : String(merged.paperLibraries || "").split(",");
         merged.paperLibraries = [...new Set(libraryNames.map((name) => cleanText(name)).filter(Boolean))];
         if (!merged.paperLibraries.length) merged.paperLibraries = [...DEFAULT_SETTINGS.paperLibraries];
+        merged.lastIntakeTime = cleanText(merged.lastIntakeTime);
         merged.defaultPaperLibrary = cleanText(merged.defaultPaperLibrary);
         if (!merged.paperLibraries.includes(merged.defaultPaperLibrary)) merged.defaultPaperLibrary = merged.paperLibraries[0];
         merged.workflowQueueEnabled = merged.workflowQueueEnabled !== false;
@@ -2297,6 +2304,86 @@ class ZoteroNotesPlugin extends Plugin {
         const database = await this.withExclusiveLock(`${PLUGIN_NAME}:database`, () => this.ensurePaperDatabase(name));
         await this.syncAllPaperDatabases();
         await openTab({ app: this.app, doc: { id: database.docId } });
+    }
+
+    intakeCandidates() {
+        // 用 dateAdded 判断「新增」：Zotero 的 version 在任何修改时都会递增，
+        // 老文献被改过标签也会被当成新文献。
+        const baseline = Date.parse(this.settings.lastIntakeTime || "") || 0;
+        return this.library.items.filter((item) => {
+            const added = Date.parse(item.data?.dateAdded || "");
+            if (!Number.isFinite(added) || added <= baseline) return false;
+            return !this.bindings[this.bindingKey(item.key)]?.parentDocId;
+        });
+    }
+
+    async intakeNewPapers() {
+        await this.refreshLibrary(false);
+        const now = new Date().toISOString();
+        if (!this.settings.lastIntakeTime) {
+            // 首次使用时把基线设为当前时间，只提示此后新增的文献。
+            await this.updateSettings({ lastIntakeTime: now });
+            showMessage(this.t("intakeNone"));
+            return { imported: 0, baseline: now };
+        }
+        const candidates = this.intakeCandidates();
+        if (!candidates.length) {
+            await this.updateSettings({ lastIntakeTime: now });
+            showMessage(this.t("intakeNone"));
+            return { imported: 0 };
+        }
+        const dialog = new Dialog({
+            title: this.t("intakeTitle"),
+            content: `<div class="b3-dialog__content"><div class="siyuan-plugin-zotero-notes__intake"></div><select class="b3-select fn__block" data-intake-library style="margin-top:12px;"></select></div><div class="b3-dialog__action"><button class="b3-button b3-button--cancel">${this.t("cancel")}</button><div class="fn__space"></div><button class="b3-button b3-button--text" data-intake-confirm>${this.t("intakeConfirm")}</button></div>`,
+            width: "560px"
+        });
+        this.prepareDialog(dialog);
+        const list = dialog.element.querySelector(".siyuan-plugin-zotero-notes__intake");
+        const select = dialog.element.querySelector("[data-intake-library]");
+        (this.settings.paperLibraries || []).forEach((name) => {
+            const option = document.createElement("option");
+            option.value = name;
+            option.textContent = name;
+            select.append(option);
+        });
+        select.value = this.settings.defaultPaperLibrary;
+        candidates.slice(0, 50).forEach((item) => {
+            const row = element("label", "siyuan-plugin-zotero-notes__citation-choice");
+            const box = document.createElement("input");
+            box.type = "checkbox";
+            box.checked = true;
+            box.dataset.itemKey = item.key;
+            const text = element("span", "", `${itemTitle(item)} · ${itemAuthors(item) || item.key}`);
+            row.append(box, text);
+            list.append(row);
+        });
+        if (candidates.length > 50) list.append(element("div", "siyuan-plugin-zotero-notes__settings-hint", `仅显示前 50 条，共 ${candidates.length} 条`));
+        dialog.element.querySelector(".b3-button--cancel").addEventListener("click", () => dialog.destroy());
+        dialog.element.querySelector("[data-intake-confirm]").addEventListener("click", () => {
+            const keys = Array.from(list.querySelectorAll("input[type=checkbox]")).filter((box) => box.checked).map((box) => box.dataset.itemKey);
+            const library = cleanText(select.value) || this.settings.defaultPaperLibrary;
+            dialog.destroy();
+            this.enqueue(async () => {
+                let imported = 0;
+                const errors = [];
+                for (const key of keys) {
+                    const item = this.library.items.find((candidate) => candidate.key === key);
+                    if (!item) continue;
+                    try {
+                        await this.createOrOpen(item, { openTab: false });
+                        await this.syncPaperDatabase(item, library);
+                        imported++;
+                    } catch (error) {
+                        errors.push(`${itemTitle(item)}：${errorMessage(error)}`);
+                    }
+                }
+                await this.updateSettings({ lastIntakeTime: now });
+                showMessage(errors.length
+                    ? `${this.t("intakeDone")} ${imported}；失败 ${errors.length} 条：${errors.slice(0, 2).join("；")}`
+                    : `${this.t("intakeDone")} ${imported}`, 8000);
+            });
+        });
+        return { imported: 0, candidates: candidates.length };
     }
 
     openLibraryManager() {
