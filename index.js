@@ -51,6 +51,8 @@ const DEFAULT_SETTINGS = {
     bibliographyHeading: "auto",
     defaultPaperTags: "",
     citeKeyFormat: "",
+    paperLibraries: ["文献数据库"],
+    defaultPaperLibrary: "文献数据库",
     onboardingCompleted: false
 };
 const FALLBACK = {
@@ -92,6 +94,14 @@ const FALLBACK = {
     stale: "已从 Zotero 移除",
     selectNotebook: "请先在插件设置中选择笔记本。",
     noAnnotations: "未找到 PDF 标注。",
+    libraryManager: "文献库管理",
+    newLibrary: "新建文献库",
+    openLibrary: "打开",
+    setDefaultLibrary: "设为默认",
+    defaultLibrary: "默认",
+    moveToLibrary: "移动到文献库",
+    projectColumn: "所属项目",
+    noteColumn: "备注",
     connectionSuccess: "Zotero 10+ 连接成功。",
     connectionFailed: "无法连接 Zotero 10+，请启动 Zotero 并在设置 → 高级中允许其他应用通信。",
     noteCreated: "论文文档和 Note 已创建。",
@@ -517,6 +527,7 @@ class ZoteroNotesPlugin extends Plugin {
         menu.addItem({ icon: "iconDownload", label: this.t("exportContent"), click: () => this.openExportDialog() });
         menu.addItem({ icon: "iconList", label: "统一多页引用 / Connected citations", click: () => this.enqueue(() => this.syncCurrentCitationTree()) });
         menu.addItem({ icon: "iconDatabase", label: "文献数据库 / Paper database", click: () => this.enqueue(() => this.openPaperDatabase()) });
+        menu.addItem({ icon: "iconFolder", label: this.t("libraryManager"), click: () => this.openLibraryManager() });
         menu.addItem({ icon: "iconUpload", label: "导入文献 / Import papers", click: () => this.openImportDialog() });
         menu.addItem({ icon: "iconSearch", label: "检索 / PDF 导入", click: () => this.openAdvancedImportDialog() });
         menu.addItem({ icon: "iconSettings", label: this.t("settings"), click: () => this.openSetting() });
@@ -825,6 +836,11 @@ class ZoteroNotesPlugin extends Plugin {
         merged.librarySyncInterval = clampInteger(merged.librarySyncInterval, 0, 1440, DEFAULT_SETTINGS.librarySyncInterval);
         merged.noteSyncInterval = clampInteger(merged.noteSyncInterval, 0, 1440, DEFAULT_SETTINGS.noteSyncInterval);
         merged.syncMode = merged.syncMode === "full" ? "full" : "incremental";
+        const libraryNames = Array.isArray(merged.paperLibraries) ? merged.paperLibraries : String(merged.paperLibraries || "").split(",");
+        merged.paperLibraries = [...new Set(libraryNames.map((name) => cleanText(name)).filter(Boolean))];
+        if (!merged.paperLibraries.length) merged.paperLibraries = [...DEFAULT_SETTINGS.paperLibraries];
+        merged.defaultPaperLibrary = cleanText(merged.defaultPaperLibrary);
+        if (!merged.paperLibraries.includes(merged.defaultPaperLibrary)) merged.defaultPaperLibrary = merged.paperLibraries[0];
         merged.workflowQueueEnabled = merged.workflowQueueEnabled !== false;
         merged.translationConcurrency = clampInteger(merged.translationConcurrency, 1, 8, DEFAULT_SETTINGS.translationConcurrency);
         merged.translationDualConcurrency = clampInteger(merged.translationDualConcurrency, 1, 128, DEFAULT_SETTINGS.translationDualConcurrency);
@@ -1618,6 +1634,7 @@ class ZoteroNotesPlugin extends Plugin {
                 { icon: "#zoteroNotesIconUpload", label: this.t("syncNote"), disabled: !binding?.noteDocId, onClick: () => this.enqueue(() => this.trackItemAction(item.key, () => this.previewNoteSync(item))) },
                 { icon: "#zoteroNotesIconNote", label: this.t("importAnnotations"), disabled: !binding?.noteDocId, onClick: () => this.enqueue(() => this.trackItemAction(item.key, () => this.importAnnotations(item))) },
                 { icon: "#zoteroNotesIconRefresh", label: "翻译 / Translate", disabled: !binding?.noteDocId, onClick: () => this.openTranslationDialog(item) },
+                { icon: "#zoteroNotesIconNote", label: this.t("moveToLibrary"), disabled: !binding?.parentDocId, onClick: () => this.openMoveLibraryDialog(item) },
                 { icon: "#zoteroNotesIconZotero", label: this.t("openZotero"), disabled: false, onClick: () => window.open(`zotero://select/library/items/${item.key}`) }
             ]
         };
@@ -1934,7 +1951,8 @@ class ZoteroNotesPlugin extends Plugin {
             itemKey: item.key,
             parentDocId: "",
             noteDocId: "",
-            noteKey: ""
+            noteKey: "",
+            library: this.settings.defaultPaperLibrary || DEFAULT_SETTINGS.defaultPaperLibrary
         };
         let path = "";
         if (!binding.parentDocId) {
@@ -2123,8 +2141,8 @@ class ZoteroNotesPlugin extends Plugin {
         return `${timestamp}-${random[0].toString(36).padStart(7, "0").slice(-7)}`;
     }
 
-    databaseSchema() {
-        return [
+    databaseSchema(includeUserColumns = false) {
+        const columns = [
             ["title", "标题"],
             ["authors", "作者"],
             ["year", "年份"],
@@ -2134,6 +2152,8 @@ class ZoteroNotesPlugin extends Plugin {
             ["url", "链接"],
             ["citekey", "引用键"]
         ];
+        // 「所属项目」与「备注」由用户在数据库里维护，插件只建列、不回写。
+        return includeUserColumns ? [...columns, ["project", this.t("projectColumn")], ["note", this.t("noteColumn")]] : columns;
     }
 
     databaseCellValue(field, item) {
@@ -2166,9 +2186,10 @@ class ZoteroNotesPlugin extends Plugin {
         });
     }
 
-    async ensurePaperDatabase() {
+    async ensurePaperDatabase(name = "") {
+        const libraryName = cleanText(name) || this.settings.defaultPaperLibrary || DEFAULT_SETTINGS.defaultPaperLibrary;
         const root = await this.ensureRoot();
-        const path = `${root.path}/文献数据库`;
+        const path = `${root.path}/${libraryName}`;
         const ids = await this.request("/api/filetree/getIDsByHPath", { notebook: this.settings.notebook, path });
         const docId = ids?.[0] || await this.request("/api/filetree/createDocWithMd", {
             notebook: this.settings.notebook,
@@ -2176,7 +2197,7 @@ class ZoteroNotesPlugin extends Plugin {
             markdown: ""
         });
         const existing = await this.databaseLibraryData(docId);
-        if (existing) return { docId, ...existing };
+        if (existing) return { docId, name: libraryName, ...existing };
         const avID = this.newBlockId();
         const avBlockId = this.newBlockId();
         await this.request("/api/block/appendBlock", {
@@ -2187,9 +2208,9 @@ class ZoteroNotesPlugin extends Plugin {
         await this.request("/api/av/renderAttributeView", { id: avID, blockID: avBlockId, page: 1, pageSize: 100, query: "", groupPaging: {}, createIfNotExist: true });
         const fieldKeyIds = {};
         let previousKeyID = "";
-        for (const [field, label] of this.databaseSchema()) {
+        for (const [field, label] of this.databaseSchema(true)) {
             const keyID = this.newBlockId();
-            const keyType = field === "tags" ? "mSelect" : field === "url" ? "url" : "text";
+            const keyType = field === "tags" || field === "project" ? "mSelect" : field === "url" ? "url" : "text";
             await this.request("/api/av/addAttributeViewKey", { avID, keyID, keyName: label, keyType, keyIcon: "", previousKeyID });
             fieldKeyIds[field] = keyID;
             previousKeyID = keyID;
@@ -2198,12 +2219,12 @@ class ZoteroNotesPlugin extends Plugin {
             id: docId,
             attrs: { [ATTR_LIBRARY_DATA]: JSON.stringify({ avID, avBlockId, fieldKeyIds }) }
         });
-        return { docId, avID, avBlockId, fieldKeyIds };
+        return { docId, name: libraryName, avID, avBlockId, fieldKeyIds };
     }
 
-    async syncPaperDatabase(item) {
+    async syncPaperDatabase(item, libraryName = "") {
         return this.withExclusiveLock(`${PLUGIN_NAME}:database`, async () => {
-            const database = await this.ensurePaperDatabase();
+            const database = await this.ensurePaperDatabase(libraryName);
             let keyChanged = false;
             let previousKeyID = "";
             for (const [field, label] of this.databaseSchema()) {
@@ -2264,7 +2285,7 @@ class ZoteroNotesPlugin extends Plugin {
             const binding = this.bindings[this.bindingKey(item.key)];
             if (!binding?.parentDocId) continue;
             try {
-                await this.syncPaperDatabase(item);
+                await this.syncPaperDatabase(item, binding.library || this.settings.defaultPaperLibrary);
             } catch (error) {
                 errors.push(`${itemTitle(item)}：${errorMessage(error)}`);
             }
@@ -2272,10 +2293,104 @@ class ZoteroNotesPlugin extends Plugin {
         if (errors.length) showMessage(`部分数据库同步失败：${errors.slice(0, 3).join("；")}`, 8000);
     }
 
-    async openPaperDatabase() {
-        const database = await this.withExclusiveLock(`${PLUGIN_NAME}:database`, () => this.ensurePaperDatabase());
+    async openPaperDatabase(name = "") {
+        const database = await this.withExclusiveLock(`${PLUGIN_NAME}:database`, () => this.ensurePaperDatabase(name));
         await this.syncAllPaperDatabases();
         await openTab({ app: this.app, doc: { id: database.docId } });
+    }
+
+    openLibraryManager() {
+        const dialog = new Dialog({
+            title: this.t("libraryManager"),
+            content: `<div class="b3-dialog__content"><div data-library-list></div><div class="fn__flex" style="gap:8px;margin-top:12px;"><input class="b3-text-field fn__flex-1" data-library-name placeholder="${this.t("newLibrary")}"><button class="b3-button b3-button--outline" data-library-create>${this.t("newLibrary")}</button></div></div>`,
+            width: "520px"
+        });
+        this.prepareDialog(dialog);
+        const list = dialog.element.querySelector("[data-library-list]");
+        const nameInput = dialog.element.querySelector("[data-library-name]");
+        const render = () => {
+            list.replaceChildren();
+            (this.settings.paperLibraries || []).forEach((name) => {
+                const row = element("div", "siyuan-plugin-zotero-notes__binding-issue");
+                const isDefault = name === this.settings.defaultPaperLibrary;
+                const label = element("strong", "", isDefault ? `${name}（${this.t("defaultLibrary")}）` : name);
+                const actions = element("div", "fn__flex");
+                actions.style.gap = "6px";
+                const open = element("button", "b3-button b3-button--outline", this.t("openLibrary"));
+                open.addEventListener("click", () => this.enqueue(async () => {
+                    await this.openPaperDatabase(name);
+                    dialog.destroy();
+                }));
+                const setDefault = element("button", "b3-button b3-button--outline", this.t("setDefaultLibrary"));
+                setDefault.disabled = isDefault;
+                setDefault.addEventListener("click", () => this.enqueue(async () => {
+                    await this.updateSettings({ defaultPaperLibrary: name });
+                    render();
+                }));
+                actions.append(open, setDefault);
+                row.append(label, actions);
+                list.append(row);
+            });
+        };
+        dialog.element.querySelector("[data-library-create]").addEventListener("click", () => this.enqueue(async () => {
+            const name = cleanText(nameInput.value);
+            if (!name) return;
+            await this.updateSettings({ paperLibraries: [...new Set([...(this.settings.paperLibraries || []), name])] });
+            await this.ensurePaperDatabase(name);
+            nameInput.value = "";
+            render();
+        }));
+        render();
+    }
+
+    async removePaperFromLibrary(item, libraryName) {
+        const binding = this.bindings[this.bindingKey(item.key)];
+        const paperDocId = binding?.parentDocId || item.key;
+        const root = await this.ensureRoot();
+        const ids = await this.request("/api/filetree/getIDsByHPath", {
+            notebook: this.settings.notebook,
+            path: `${root.path}/${cleanText(libraryName)}`
+        });
+        const docId = ids?.[0];
+        if (!docId) return false;
+        const data = await this.databaseLibraryData(docId);
+        if (!data) return false;
+        const rows = await this.request("/api/av/getAttributeViewItemIDsByBoundIDs", { avID: data.avID, blockIDs: [paperDocId] });
+        const rowID = rows?.[paperDocId];
+        if (!rowID) return false;
+        // srcIDs 要传数据库行 ID，传块 ID 会静默不删除。
+        await this.request("/api/av/removeAttributeViewBlocks", { avID: data.avID, srcIDs: [rowID] });
+        return true;
+    }
+
+    openMoveLibraryDialog(item) {
+        const binding = this.bindings[this.bindingKey(item.key)];
+        if (!binding?.parentDocId) return;
+        const dialog = new Dialog({
+            title: this.t("moveToLibrary"),
+            content: `<div class="b3-dialog__content"><select class="b3-select fn__block" data-library-select></select></div><div class="b3-dialog__action"><button class="b3-button b3-button--cancel">${this.t("cancel")}</button><div class="fn__space"></div><button class="b3-button b3-button--text" data-library-confirm>${this.t("save")}</button></div>`,
+            width: "420px"
+        });
+        this.prepareDialog(dialog);
+        const select = dialog.element.querySelector("[data-library-select]");
+        (this.settings.paperLibraries || []).forEach((name) => {
+            const option = document.createElement("option");
+            option.value = name;
+            option.textContent = name;
+            select.append(option);
+        });
+        select.value = binding.library || this.settings.defaultPaperLibrary;
+        dialog.element.querySelector(".b3-button--cancel").addEventListener("click", () => dialog.destroy());
+        dialog.element.querySelector("[data-library-confirm]").addEventListener("click", () => this.enqueue(async () => {
+            const target = cleanText(select.value) || this.settings.defaultPaperLibrary;
+            const previous = binding.library || this.settings.defaultPaperLibrary;
+            if (previous !== target) await this.removePaperFromLibrary(item, previous);
+            binding.library = target;
+            await this.saveBinding(binding);
+            await this.syncPaperDatabase(item, target);
+            dialog.destroy();
+            showMessage(`${itemTitle(item)} → ${target}`);
+        }));
     }
 
     async metadataMarkdown(item, noteDocId) {

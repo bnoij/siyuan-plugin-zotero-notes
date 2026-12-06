@@ -112,7 +112,8 @@ test("createOrOpen supports background document creation and returns both IDs", 
         itemKey: "ITEMKEY1",
         parentDocId: "PARENTDOC",
         noteDocId: "NOTEDOC",
-        noteKey: ""
+        noteKey: "",
+        library: "文献数据库"
     });
 });
 
