@@ -100,6 +100,8 @@ The top-bar plugin menu opens the multi-item citation selector and export dialog
 - Settings are grouped into Basic, Sync, Writing, Translation, and Advanced. Switching tabs does not save. Translation now exposes per-document request concurrency.
 - The Dock keeps one primary action and moves secondary operations into **More**. Settings and dialogs use scrolling content, persistent actions, and single-column fields in narrow containers.
 
+Version 0.6.9 fixes a regression that came with the status indicators: while the Note sync preview was open, the plugin held the operation queue for as long as the dialog stayed open, so the paper database, one-click intake and every other queued action stalled until the preview was closed. Exporting and converting the Note still run in the queue, and the write is queued again when you confirm, but the dialog itself no longer blocks other work.
+
 Version 0.6.8 fixes two problems in one-click intake: importing into a non-default library now records that library on the binding (it previously kept the default, so later syncs wrote the row back into the default library), and the baseline no longer advances when an item fails to import, so failed papers are offered again next time.
 
 Version 0.6.7 adds one-click intake of new papers: items saved with the Zotero Connector land in Zotero first, and the new "Import new papers" command then lists the papers added since the last baseline that have no SiYuan note yet, so you can create their paper documents and Notes in one click and file them into the chosen library. The first run only records a baseline, and "new" is decided by Zotero's `dateAdded`, so editing an old item never shows up as new.

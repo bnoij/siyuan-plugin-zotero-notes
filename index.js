@@ -606,7 +606,7 @@ class ZoteroNotesPlugin extends Plugin {
             const needsRecovery = this.recoveryRequired.has(item.key);
             menu.addItem({ icon: "iconNote", label: needsRecovery ? "恢复 Note" : "打开 Note", click: () => this.enqueue(() => this.createOrOpen(item)) });
             menu.addItem({ icon: "iconRefresh", label: this.t("refreshMetadata"), click: () => this.enqueue(() => this.refreshMetadata(item)) });
-            menu.addItem({ icon: "iconUpload", label: this.t("syncNote"), click: () => this.enqueue(() => this.previewNoteSync(item)) });
+            menu.addItem({ icon: "iconUpload", label: this.t("syncNote"), click: () => this.runDetached(() => this.previewNoteSync(item)) });
             menu.addItem({ icon: "iconNote", label: this.t("importAnnotations"), click: () => this.enqueue(() => this.importAnnotations(item)) });
             menu.addItem({ icon: "iconLanguage", label: "翻译 PDF", click: () => this.openTranslationDialog(item) });
             menu.addItem({ icon: "iconZotero", label: this.t("openZotero"), click: () => window.open(`zotero://select/library/items/${item.key}`) });
@@ -1638,7 +1638,7 @@ class ZoteroNotesPlugin extends Plugin {
             primary,
             secondary: [
                 { icon: "#zoteroNotesIconRefresh", label: this.t("refreshMetadata"), disabled: !binding, onClick: () => this.enqueue(() => this.trackItemAction(item.key, () => this.refreshMetadata(item))) },
-                { icon: "#zoteroNotesIconUpload", label: this.t("syncNote"), disabled: !binding?.noteDocId, onClick: () => this.enqueue(() => this.trackItemAction(item.key, () => this.previewNoteSync(item))) },
+                { icon: "#zoteroNotesIconUpload", label: this.t("syncNote"), disabled: !binding?.noteDocId, onClick: () => this.runDetached(() => this.trackItemAction(item.key, () => this.previewNoteSync(item))) },
                 { icon: "#zoteroNotesIconNote", label: this.t("importAnnotations"), disabled: !binding?.noteDocId, onClick: () => this.enqueue(() => this.trackItemAction(item.key, () => this.importAnnotations(item))) },
                 { icon: "#zoteroNotesIconRefresh", label: "翻译 / Translate", disabled: !binding?.noteDocId, onClick: () => this.openTranslationDialog(item) },
                 { icon: "#zoteroNotesIconNote", label: this.t("moveToLibrary"), disabled: !binding?.parentDocId, onClick: () => this.openMoveLibraryDialog(item) },
@@ -1700,12 +1700,27 @@ class ZoteroNotesPlugin extends Plugin {
         return button;
     }
 
+    reportFailure(error) {
+        if (error?.name !== "AbortError") showMessage(`${this.t("operationFailed")}: ${errorMessage(error)}`, 8000);
+    }
+
     enqueue(operation) {
         const previous = this.operationQueue || Promise.resolve();
-        this.operationQueue = previous.then(operation).catch((error) => {
-            if (error.name !== "AbortError") showMessage(`${this.t("operationFailed")}: ${errorMessage(error)}`, 8000);
-        });
+        this.operationQueue = previous.then(operation).catch((error) => this.reportFailure(error));
         return this.operationQueue;
+    }
+
+    // 与 enqueue 共用同一条队列，但把错误交还给调用方，由调用方决定如何提示。
+    enqueueStrict(operation) {
+        const previous = this.operationQueue || Promise.resolve();
+        const next = previous.then(operation);
+        this.operationQueue = next.catch(() => {});
+        return next;
+    }
+
+    // 会一直等待用户确认的操作（如回传预览）不能占用操作队列，否则对话框打开期间其它操作全部卡住。
+    runDetached(operation) {
+        return Promise.resolve().then(operation).catch((error) => this.reportFailure(error));
     }
 
     async rebuildBindings() {
@@ -2540,14 +2555,20 @@ class ZoteroNotesPlugin extends Plugin {
         showMessage(this.t("metadataRefreshed"));
     }
 
-    async previewNoteSync(item) {
-        const binding = this.bindings[this.bindingKey(item.key)];
-        if (!binding?.noteDocId) throw new Error(this.t("openParentFirst"));
+    async prepareNoteSyncPreview(binding) {
         const exported = String(await this.request("/api/lute/copyStdMarkdown", { id: binding.noteDocId }) || "");
         const rawMarkdown = exported.replace(/^# Note(?:\r?\n){2}/, "");
         const markdown = prepareNoteMarkdown(rawMarkdown);
         const converted = await this.request("/api/lute/md2html", { markdown, mode: "" });
         const sanitized = await this.sanitizeNoteHTML(converted?.html || "");
+        return { rawMarkdown, markdown, convertedHTML: converted?.html || "", sanitized };
+    }
+
+    async previewNoteSync(item) {
+        const binding = this.bindings[this.bindingKey(item.key)];
+        if (!binding?.noteDocId) throw new Error(this.t("openParentFirst"));
+        // 导出与转换放进队列串行执行；对话框本身不占用队列，否则用户确认期间其它操作全部卡住。
+        const { rawMarkdown, markdown, convertedHTML, sanitized } = await this.enqueueStrict(() => this.prepareNoteSyncPreview(binding));
         return new Promise((resolve) => {
         let settled = false;
         const settle = (status) => {
@@ -2571,7 +2592,7 @@ class ZoteroNotesPlugin extends Plugin {
         warnings.textContent = messages.join("\n");
         const lossBox = dialog.element.querySelector(".siyuan-plugin-zotero-notes__losses");
         lossBox.append(element("div", "siyuan-plugin-zotero-notes__losses-title", this.t("lossTitle")));
-        const losses = analyzeFormatLosses(rawMarkdown, converted?.html || "");
+        const losses = analyzeFormatLosses(rawMarkdown, convertedHTML);
         if (losses.length) {
             const list = element("ul");
             losses.forEach((key) => list.append(element("li", "", this.t(`loss${key}`))));
@@ -2586,15 +2607,18 @@ class ZoteroNotesPlugin extends Plugin {
         buttons[1].addEventListener("click", async () => {
             buttons[1].disabled = true;
             try {
-                await this.syncNote(item, binding, sanitized.html);
-                binding.noteHash = stableHash(markdown);
-                await this.saveBinding(binding);
+                // 真正的回传写入仍然走队列，保证与其它操作串行；对话框等待期间不占队列。
+                await this.enqueueStrict(async () => {
+                    await this.syncNote(item, binding, sanitized.html);
+                    binding.noteHash = stableHash(markdown);
+                    await this.saveBinding(binding);
+                });
                 settle("synced");
                 dialog.destroy();
                 showMessage(this.t("syncSuccess"));
             } catch (error) {
                 if (error.status === 412) showMessage(this.t("syncConflict"), 8000);
-                else showMessage(`${this.t("operationFailed")}: ${errorMessage(error)}`, 8000);
+                else this.reportFailure(error);
                 settle("failed");
             } finally {
                 buttons[1].disabled = false;
