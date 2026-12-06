@@ -5,6 +5,8 @@ const openedDocuments = [];
 const dialogInstances = [];
 const menuInstances = [];
 let activeEditor = null;
+let dialogFactory = null;
+function setDialogFactory(factory) { dialogFactory = factory; }
 function dialogElement() {
     return {
         textContent: "",
@@ -24,7 +26,7 @@ Module._load = function (request, parent, isMain) {
             Dialog: class {
                 constructor(options) {
                     this.options = options;
-                    this.element = { querySelector: () => dialogElement() };
+                    this.element = dialogFactory ? dialogFactory(options) : { querySelector: () => dialogElement() };
                     dialogInstances.push(this);
                 }
                 destroy() { this.options.destroyCallback?.(); }
@@ -99,4 +101,4 @@ function stubRemote(plugin, { items = [remoteItem()], collections = [remoteColle
     plugin.fetchAll = async (path) => path.includes("collections") ? collections : items;
 }
 
-module.exports = { makePlugin, remoteItem, remoteCollection, stubRemote, openedDocuments, dialogInstances, menuInstances, PluginClass, setActiveEditor: (editor) => { activeEditor = editor; } };
+module.exports = { makePlugin, remoteItem, remoteCollection, stubRemote, openedDocuments, dialogInstances, menuInstances, PluginClass, setActiveEditor: (editor) => { activeEditor = editor; }, setDialogFactory };
