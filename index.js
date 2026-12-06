@@ -2364,26 +2364,38 @@ class ZoteroNotesPlugin extends Plugin {
             const library = cleanText(select.value) || this.settings.defaultPaperLibrary;
             dialog.destroy();
             this.enqueue(async () => {
-                let imported = 0;
-                const errors = [];
-                for (const key of keys) {
-                    const item = this.library.items.find((candidate) => candidate.key === key);
-                    if (!item) continue;
-                    try {
-                        await this.createOrOpen(item, { openTab: false });
-                        await this.syncPaperDatabase(item, library);
-                        imported++;
-                    } catch (error) {
-                        errors.push(`${itemTitle(item)}：${errorMessage(error)}`);
-                    }
-                }
-                await this.updateSettings({ lastIntakeTime: now });
+                const { imported, errors } = await this.intakePapers(keys, library);
+                // 有条目失败时不推进基线，失败的文献下次仍会被列出。
+                if (!errors.length) await this.updateSettings({ lastIntakeTime: now });
                 showMessage(errors.length
                     ? `${this.t("intakeDone")} ${imported}；失败 ${errors.length} 条：${errors.slice(0, 2).join("；")}`
                     : `${this.t("intakeDone")} ${imported}`, 8000);
             });
         });
         return { imported: 0, candidates: candidates.length };
+    }
+
+    async intakePapers(keys, library) {
+        const target = cleanText(library) || this.settings.defaultPaperLibrary;
+        let imported = 0;
+        const errors = [];
+        for (const key of keys) {
+            const item = this.library.items.find((candidate) => candidate.key === key);
+            if (!item) continue;
+            try {
+                await this.createOrOpen(item, { openTab: false });
+                const binding = this.bindings[this.bindingKey(item.key)];
+                if (binding && binding.library !== target) {
+                    binding.library = target;
+                    await this.saveBinding(binding);
+                }
+                await this.syncPaperDatabase(item, target);
+                imported++;
+            } catch (error) {
+                errors.push(`${itemTitle(item)}：${errorMessage(error)}`);
+            }
+        }
+        return { imported, errors };
     }
 
     openLibraryManager() {
