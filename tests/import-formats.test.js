@@ -58,6 +58,61 @@ test("importPapers skips duplicates only after an explicit decision", async () =
     assert.equal(imported.length, 1);
 });
 
+test("importFile keeps import failures instead of hiding them behind parse errors", async () => {
+    const plugin = makePlugin();
+    plugin.importPapers = async () => ({
+        imported: 0,
+        skipped: 0,
+        merged: 0,
+        errors: [{ itemStatus: "error", error: "Zotero rejected the item" }]
+    });
+    const file = { text: async () => JSON.stringify([{ id: "x", type: "article-journal", title: "Paper" }]) };
+    const outcome = await plugin.importFile(file, "skip");
+    assert.equal(outcome.imported, 0);
+    assert.equal(outcome.errors.length, 1);
+    assert.equal(outcome.errors[0].error, "Zotero rejected the item");
+});
+
+test("importPapers reports merge failures instead of dropping them", async () => {
+    const plugin = makePlugin();
+    const duplicate = remoteItem("PAPER002");
+    duplicate.data.title = "Duplicate";
+    duplicate.data.DOI = "10.1000/merge";
+    plugin.library.items = [duplicate];
+    plugin.mergeIntoZoteroItem = async () => { throw new Error("Zotero rejected the merge"); };
+    const result = await plugin.importPapers([{ title: "Duplicate", doi: "10.1000/merge", creators: [], tags: [] }], { duplicateAction: "merge" });
+    assert.equal(result.merged, 0);
+    assert.equal(result.errors.length, 1);
+    assert.match(result.errors[0].error, /rejected the merge/);
+});
+
+test("researchItemData never sends name together with firstName and lastName", () => {
+    const plugin = makePlugin();
+    const twoField = plugin.researchItemData({ title: "T", creators: [{ family: "Test", given: "Zotero Notes" }] });
+    assert.deepEqual(twoField.creators, [{ creatorType: "author", lastName: "Test", firstName: "Zotero Notes" }]);
+    assert.equal("name" in twoField.creators[0], false);
+    const singleField = plugin.researchItemData({ title: "T", creators: [{ name: "Zotero Notes" }] });
+    assert.deepEqual(singleField.creators, [{ creatorType: "author", name: "Zotero Notes" }]);
+    const fromAuthors = plugin.researchItemData({ title: "T", authors: ["Someone"] });
+    assert.deepEqual(fromAuthors.creators, [{ creatorType: "author", name: "Someone" }]);
+    const empty = plugin.researchItemData({ title: "T", creators: [{ family: "", given: "" }] });
+    assert.deepEqual(empty.creators, []);
+});
+
+test("createResearchItem reports the reason Zotero rejected the item", async () => {
+    const plugin = makePlugin();
+    plugin.withWriteKey = async (operation) => operation("KEY");
+    plugin.zoteroRequest = async () => ({
+        data: { successful: {}, failed: { "0": { code: 400, message: "Invalid itemType" } } },
+        response: new Headers(),
+        serverID: "server"
+    });
+    await assert.rejects(
+        () => plugin.createResearchItem({ title: "Paper", creators: [], tags: [] }, ""),
+        /Invalid itemType/
+    );
+});
+
 test("parseImportData rejects malformed content without losing valid entries", () => {
     const plugin = makePlugin();
     const result = plugin.parseImportData(`[{"type":"article-journal","title":"Paper","author":[]}]`);

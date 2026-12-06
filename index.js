@@ -3707,22 +3707,24 @@ class ZoteroNotesPlugin extends Plugin {
             candidates.push(paper);
         }
         let merged = 0;
+        const mergeErrors = [];
         for (const entry of merges) {
             try {
                 if (await this.mergeIntoZoteroItem(entry.item, entry.paper)) merged++;
             } catch (error) {
                 console.warn("Zotero merge failed", errorMessage(error));
+                mergeErrors.push({ itemStatus: "error", title: cleanText(entry.paper?.title), error: errorMessage(error) });
             }
         }
         const created = candidates.length ? await this.ensurePapers(candidates, { forceCreate: action === "create" }) : [];
-        const errors = created.filter((result) => result.itemStatus === "error");
+        const errors = [...created.filter((result) => result.itemStatus === "error"), ...mergeErrors];
         return { imported: created.length - errors.length, skipped, merged, errors };
     }
 
     async importFile(file, duplicateAction = "skip") {
         const result = this.parseImportData(await file.text());
         const imported = await this.importPapers(result.papers, { duplicateAction });
-        return { ...imported, errors: result.errors };
+        return { ...imported, errors: [...(imported.errors || []), ...(result.errors || [])] };
     }
 
     openImportDialog() {
@@ -3742,8 +3744,16 @@ class ZoteroNotesPlugin extends Plugin {
                 return;
             }
             this.enqueue(async () => {
-                const outcome = await this.importFile(file, action.value);
-                result.textContent = `已导入 ${outcome.imported} 篇，跳过重复 ${outcome.skipped} 篇${outcome.merged ? `，合并 ${outcome.merged} 篇` : ""}${outcome.errors.length ? `，失败 ${outcome.errors.length} 条` : ""}`;
+                try {
+                    const outcome = await this.importFile(file, action.value);
+                    const failures = (outcome.errors || [])
+                        .map((entry) => cleanText(entry?.error || errorMessage(entry)))
+                        .filter(Boolean);
+                    result.textContent = `已导入 ${outcome.imported} 篇，跳过重复 ${outcome.skipped} 篇${outcome.merged ? `，合并 ${outcome.merged} 篇` : ""}${failures.length ? `，失败 ${failures.length} 条` : ""}`;
+                    if (failures.length) result.textContent += `\n${failures.slice(0, 3).join("\n")}`;
+                } catch (error) {
+                    result.textContent = `${this.t("operationFailed")}: ${errorMessage(error)}`;
+                }
             });
         });
     }
@@ -4285,14 +4295,20 @@ class ZoteroNotesPlugin extends Plugin {
 
     researchItemData(paper, itemType = paper?.itemType || "preprint") {
         const identity = this.researchPaperIdentity(paper);
+        // Zotero 拒绝同时带 name 与 firstName/lastName 的作者，必须二选一。
         const creators = Array.isArray(paper.creators)
-            ? paper.creators.map((creator) => ({
-                creatorType: creator.creatorType || "author",
-                lastName: cleanText(creator.family || creator.lastName),
-                firstName: cleanText(creator.given || creator.firstName),
-                name: cleanText(creator.name)
-            }))
-            : (Array.isArray(paper.authors) ? paper.authors : []).filter(Boolean).map((name) => ({ creatorType: "author", name: cleanText(name) }));
+            ? paper.creators.map((creator) => {
+                const creatorType = creator.creatorType || "author";
+                const lastName = cleanText(creator.family || creator.lastName);
+                const firstName = cleanText(creator.given || creator.firstName);
+                if (lastName || firstName) return { creatorType, lastName, firstName };
+                const name = cleanText(creator.name);
+                return name ? { creatorType, name } : null;
+            }).filter(Boolean)
+            : (Array.isArray(paper.authors) ? paper.authors : [])
+                .map((name) => cleanText(name))
+                .filter(Boolean)
+                .map((name) => ({ creatorType: "author", name }));
         const data = {
             itemType,
             title: cleanText(paper.title),
@@ -4372,7 +4388,11 @@ class ZoteroNotesPlugin extends Plugin {
             }
             const saved = created.data?.successful?.["0"];
             const key = saved?.key || saved?.data?.key;
-            if (!key) throw new Error("Zotero did not return the created item key.");
+            if (!key) {
+                const failed = created.data?.failed?.["0"];
+                const reason = cleanText(failed?.message || failed?.data?.message || "");
+                throw new Error(`Zotero did not return the created item key.${reason ? ` ${reason}` : ""}`);
+            }
             return { key, data: { ...saved.data, key } };
         });
     }
