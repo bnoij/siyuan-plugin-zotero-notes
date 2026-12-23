@@ -72,3 +72,47 @@ test("uploadZoteroFile follows authorize, upload, and commit phases", async () =
     assert.equal(calls[2].path, "/users/0/items/ATTACH1/file");
     assert.equal(calls[2].options.rawBody, "upload=upload1");
 });
+
+test("translationAttachment picks the file attachment when a URL-type PDF comes first", async () => {
+    const plugin = makePlugin();
+    const requested = [];
+    plugin.zoteroRequest = async (path) => {
+        requested.push(path);
+        return { data: "file:///C:/Paper%20Life/input%20file.pdf" };
+    };
+    let input;
+    plugin.runPdf2zh = async (options) => {
+        input = options.input;
+        return { outputPath: "out.pdf", mode: "mono" };
+    };
+    plugin.nodeRequire = (name) => name === "path" ? require("path") : require("fs");
+    const item = {
+        key: "PAPER002",
+        attachments: [
+            { key: "URLPDF1", data: { contentType: "application/pdf", linkMode: "imported_url" } },
+            { key: "FILEPDF1", data: { contentType: "application/pdf", linkMode: "imported_file", filename: "input file.pdf" } }
+        ]
+    };
+
+    await assert.rejects(plugin.translationAttachment(item, "mono"), /readFileSync|ENOENT|no such file/);
+    assert.equal(input, "C:/Paper Life/input file.pdf");
+    assert.equal(requested.length, 1);
+    assert.match(requested[0], /\/items\/FILEPDF1\/file\/view\/url$/);
+    assert.equal(requested.some((path) => path.includes("URLPDF1")), false);
+});
+
+test("translationAttachment rejects items that only have URL-type PDFs", async () => {
+    const plugin = makePlugin();
+    let requested = 0;
+    plugin.zoteroRequest = async () => { requested += 1; return { data: "" }; };
+    const item = {
+        key: "PAPER003",
+        attachments: [
+            { key: "URLPDF1", data: { contentType: "application/pdf", linkMode: "linked_url" } },
+            { key: "URLPDF2", data: { contentType: "application/pdf", linkMode: "imported_url" } }
+        ]
+    };
+
+    await assert.rejects(plugin.translationAttachment(item, "mono"), /没有可翻译的 PDF 原稿/);
+    assert.equal(requested, 0);
+});

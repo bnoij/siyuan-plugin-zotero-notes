@@ -4,6 +4,9 @@ const originalLoad = Module._load;
 const openedDocuments = [];
 const dialogInstances = [];
 const menuInstances = [];
+const messages = [];
+const messageCalls = [];
+const hiddenMessages = [];
 let activeEditor = null;
 let dialogFactory = null;
 function setDialogFactory(factory) { dialogFactory = factory; }
@@ -42,7 +45,13 @@ Module._load = function (request, parent, isMain) {
                 addItem(item) { this.items.push(item); }
                 open(position) { this.opened.push(position); }
             },
-            showMessage: () => {},
+            showMessage: (message, timeout) => {
+                const text = String(message);
+                messages.push(text);
+                messageCalls.push({ message: text, timeout });
+                return `message-${messageCalls.length}`;
+            },
+            hideMessage: (id) => { hiddenMessages.push(id); },
             openTab: async (options) => openedDocuments.push(options),
             getActiveEditor: () => activeEditor
         };
@@ -101,4 +110,4 @@ function stubRemote(plugin, { items = [remoteItem()], collections = [remoteColle
     plugin.fetchAll = async (path) => path.includes("collections") ? collections : items;
 }
 
-module.exports = { makePlugin, remoteItem, remoteCollection, stubRemote, openedDocuments, dialogInstances, menuInstances, PluginClass, setActiveEditor: (editor) => { activeEditor = editor; }, setDialogFactory };
+module.exports = { makePlugin, remoteItem, remoteCollection, stubRemote, openedDocuments, dialogInstances, menuInstances, messages, messageCalls, hiddenMessages, PluginClass, setActiveEditor: (editor) => { activeEditor = editor; }, setDialogFactory };

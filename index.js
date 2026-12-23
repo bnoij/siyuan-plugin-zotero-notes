@@ -1,11 +1,15 @@
-const { Plugin, Dialog, Menu, Setting, showMessage, openTab, getActiveEditor, openSetting: openSiYuanSetting } = require("siyuan");
+const { Plugin, Dialog, Menu, Setting, showMessage, hideMessage, openTab, getActiveEditor, openSetting: openSiYuanSetting } = require("siyuan");
 
 const PLUGIN_NAME = "siyuan-plugin-zotero-notes";
+const PLUGIN_VERSION = "0.6.9";
 const ZOTERO_API = "http://127.0.0.1:23119/api";
 const USER_PREFIX = "/users/0";
 const PAGE_SIZE = 100;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
+const DEFAULT_ATTACHMENT_IMPORT_DIR = "assets/zotero";
+const ATTACHMENT_LEDGER_FILE = "attachment-ledger.json";
+const REASONING_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"];
 const ATTR_SERVER = "custom-zotero-server-id";
 const ATTR_ITEM = "custom-zotero-item-key";
 const ATTR_NOTE_DOC = "custom-zotero-note-doc-id";
@@ -16,6 +20,156 @@ const ATTR_BIB = "custom-zotero-bib";
 const ATTR_ANNOTATIONS = "custom-zotero-annotations";
 const ATTR_LIBRARY_DATA = "custom-zotero-library-data";
 const ATTR_BIBSNAP = "custom-zotero-bibsnap";
+const ATTR_RELATED = "custom-zotero-related";
+const ATTR_RELATED_LINK = "custom-zotero-related-link";
+const ATTR_HOME = "custom-zotero-home";
+const RELATION_TYPES = ["zotero-related", "manual", "citation", "shared-authors", "shared-tags", "shared-collections"];
+const RELATION_LABEL_KEYS = {
+    "zotero-related": "relationZotero",
+    manual: "relationManual",
+    citation: "relationCitation",
+    "shared-authors": "relationAuthors",
+    "shared-tags": "relationTags",
+    "shared-collections": "relationCollections"
+};
+
+function relationKeysFromUris(uris) {
+    const keys = [];
+    (Array.isArray(uris) ? uris : []).forEach((uri) => {
+        const match = /\/items\/([A-Za-z0-9]+)\/?$/.exec(String(uri || "").trim());
+        if (match && !keys.includes(match[1])) keys.push(match[1]);
+    });
+    return keys;
+}
+
+function creatorTokens(item) {
+    const tokens = new Set();
+    ((item?.data?.creators) || []).forEach((creator) => {
+        const name = cleanText(creator?.name) || [cleanText(creator?.lastName), cleanText(creator?.firstName)].filter(Boolean).join(" ");
+        const normalized = name.toLocaleLowerCase().replace(/\s+/g, " ").trim();
+        if (normalized) tokens.add(normalized);
+    });
+    return tokens;
+}
+
+function tagTokens(item) {
+    const tokens = new Set();
+    ((item?.data?.tags) || []).forEach((tag) => {
+        const normalized = cleanText(typeof tag === "string" ? tag : tag?.tag).toLocaleLowerCase();
+        if (normalized) tokens.add(normalized);
+    });
+    return tokens;
+}
+
+function collectionTokens(item) {
+    const tokens = new Set();
+    ((item?.data?.collections) || []).forEach((key) => {
+        const normalized = cleanText(key);
+        if (normalized) tokens.add(normalized);
+    });
+    return tokens;
+}
+
+function sharedTokens(left, right) {
+    const shared = [];
+    left.forEach((token) => { if (right.has(token)) shared.push(token); });
+    return shared;
+}
+
+// 相似度候选：共同作者 / 共享关键词 / 共享分类，三类命中数之和达到阈值才算候选。
+function buildSimilarityCandidates(item, items, threshold = 2) {
+    const authors = creatorTokens(item);
+    const tags = tagTokens(item);
+    const collections = collectionTokens(item);
+    const candidates = [];
+    (items || []).forEach((candidate) => {
+        if (!candidate?.key || candidate.key === item?.key) return;
+        const sharedAuthors = sharedTokens(authors, creatorTokens(candidate));
+        const sharedTags = sharedTokens(tags, tagTokens(candidate));
+        const sharedCollections = sharedTokens(collections, collectionTokens(candidate));
+        const score = sharedAuthors.length + sharedTags.length + sharedCollections.length;
+        if (score < threshold) return;
+        const types = [];
+        if (sharedAuthors.length) types.push("shared-authors");
+        if (sharedTags.length) types.push("shared-tags");
+        if (sharedCollections.length) types.push("shared-collections");
+        candidates.push({ key: candidate.key, types, score, shared: { authors: sharedAuthors, tags: sharedTags, collections: sharedCollections } });
+    });
+    return candidates;
+}
+
+// 每条关系都带来源类型；同一候选的多种来源合并成一条，分数累加，便于追溯。
+function mergeRelationCandidates(groups) {
+    const merged = new Map();
+    (groups || []).forEach((group) => {
+        (group?.candidates || []).forEach((candidate) => {
+            if (!candidate?.key) return;
+            const existing = merged.get(candidate.key) || { key: candidate.key, types: [], score: 0, shared: { authors: [], tags: [], collections: [] } };
+            (candidate.types || []).forEach((type) => { if (!existing.types.includes(type)) existing.types.push(type); });
+            existing.score += Number(candidate.score) || 0;
+            for (const field of ["authors", "tags", "collections"]) {
+                (candidate.shared?.[field] || []).forEach((token) => { if (!existing.shared[field].includes(token)) existing.shared[field].push(token); });
+            }
+            merged.set(candidate.key, existing);
+        });
+    });
+    return [...merged.values()];
+}
+
+function sortAndLimitCandidates(candidates, limit = 5) {
+    const rows = [...(candidates || [])];
+    rows.sort((a, b) => (b.score - a.score) || a.key.localeCompare(b.key));
+    const max = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 5;
+    return rows.slice(0, max);
+}
+
+// 手动关联按绑定键（serverID:itemKey）成对保存，反向那一侧也必须落在绑定键命名空间里，
+// 否则 manualRelationKeys() 查不到反向关系。
+function normalizeManualRelations(raw) {
+    const pairs = new Map();
+    const add = (left, right) => {
+        if (!left || !right || left === right) return;
+        if (!pairs.has(left)) pairs.set(left, new Set());
+        pairs.get(left).add(right);
+    };
+    const splitKey = (key) => {
+        const index = key.lastIndexOf(":");
+        return index > 0 ? { prefix: key.slice(0, index), item: key.slice(index + 1) } : { prefix: "", item: key };
+    };
+    if (raw && typeof raw === "object") {
+        for (const [left, rights] of Object.entries(raw)) {
+            const leftKey = cleanText(left);
+            const leftParts = splitKey(leftKey);
+            (Array.isArray(rights) ? rights : []).forEach((right) => {
+                const rightItem = cleanText(right);
+                if (!rightItem || rightItem === leftParts.item) return;
+                add(leftKey, rightItem);
+                add(leftParts.prefix ? `${leftParts.prefix}:${rightItem}` : rightItem, leftParts.item);
+            });
+        }
+    }
+    const result = {};
+    [...pairs.entries()].sort((a, b) => a[0].localeCompare(b[0])).forEach(([left, rights]) => {
+        result[left] = [...rights].sort();
+    });
+    return result;
+}
+
+const ATTR_READ_STATUS = "custom-zotero-read-status";
+const ATTR_READ_PROGRESS = "custom-zotero-read-progress";
+const READ_STATUSES = ["unread", "reading", "read", "shelved"];
+// 失败提示不必停留 8 秒；用户下一次操作时也会主动收起。
+const FAILURE_MESSAGE_MS = 3500;
+const READING_PROGRESS_SETTINGS_TTL = 30000;
+const READING_PROGRESS_ITEM_TTL = 15000;
+const READING_PROGRESS_LIBRARY_TTL = 30000;
+const READING_PROGRESS_TOTAL_MISS_TTL = 60000;
+const READ_STATUS_LABEL_KEYS = {
+    unread: "readStatusUnread",
+    reading: "readStatusReading",
+    read: "readStatusRead",
+    shelved: "readStatusShelved"
+};
 const CITATION_FORMS = ["numeric", "author-date", "narrative"];
 const CITATION_STYLES = [
     ["ieee", "IEEE"],
@@ -30,9 +184,12 @@ const CITATION_STYLES = [
     ["elsevier-with-harvard", "Elsevier Harvard"],
     ["turabian", "Turabian"]
 ];
+const CITATION_LINK_BEHAVIORS = ["card", "ctrl", "always"];
+const DEFAULT_HOME_TEMPLATE = "{{refreshButton}} · {{editButton}} · {{noteLink}} · 更新于 {{updatedAt}}\n\n# {{title}}\n\n{{metadataTable}}\n\n{{if abstract}}## 摘要\n\n{{abstract}}\n\n{{end}}{{if tags}}## 标签\n\n{{tagList}}\n\n{{end}}## 附件与同步状态\n\n{{attachmentTable}}\n\n> 打开首页时会自动从 Zotero 刷新；也可以点击上方的「刷新」。";
 const DEFAULT_SETTINGS = {
     notebook: "",
     rootName: "Zotero",
+    attachmentImportDir: "assets/zotero",
     autoImport: true,
     authorLimit: 0,
     librarySyncInterval: 0,
@@ -40,21 +197,37 @@ const DEFAULT_SETTINGS = {
     syncMode: "incremental",
     workflowQueueEnabled: true,
     noteTemplate: "# {{title}}\n\n{{if authors}}**作者：** {{authors}}\n\n{{end}}{{if year}}**年份：** {{year}}\n\n{{end}}{{if DOI}}**DOI：** {{DOI}}\n\n{{end}}{{if abstract}}## 摘要\n\n{{abstract}}\n\n{{end}}{{range tags}}- {{.}}\n{{end}}",
+    homeTemplate: DEFAULT_HOME_TEMPLATE,
+    readingSyncEnabled: true,
+    readingStartPercent: 1,
+    readingDonePercent: 95,
     pdf2zhPath: "pdf2zh",
     translationSource: "en",
     translationTarget: "zh",
     translationConcurrency: 1,
     translationDualConcurrency: 4,
     translationSecretNames: [],
+    translationBackend: "cli",
+    translationServerUrl: "http://127.0.0.1:8890",
+    translationServerEngine: "pdf2zh_next",
+    translationServerService: "minimax",
+    translationServerModel: "DeepSeek-Flash",
+    translationServerReasoningEffort: "",
+    translationServerApiUrl: "https://api.minimax.cn/v1",
+    translationServerSecretName: "MINIMAX_API_KEY",
     citationStyle: "ieee",
     citationForm: "numeric",
+    citationLinkBehavior: "card",
     bibliographyHeading: "auto",
     defaultPaperTags: "",
     citeKeyFormat: "",
     paperLibraries: ["文献数据库"],
     defaultPaperLibrary: "文献数据库",
     lastIntakeTime: "",
-    onboardingCompleted: false
+    onboardingCompleted: false,
+    relatedMaxCandidates: 5,
+    relatedSimilarityThreshold: 2,
+    relatedWriteBack: false
 };
 const FALLBACK = {
     pluginName: "Zotero 笔记",
@@ -84,7 +257,10 @@ const FALLBACK = {
     testConnection: "测试 Zotero 连接",
     newNote: "新建笔记",
     openNote: "打开笔记",
+    openHome: "打开首页",
     refreshMetadata: "刷新元数据",
+    refreshFailed: "刷新元数据失败",
+    itemUnavailable: "未从 Zotero 获取到条目数据",
     syncNote: "回传 Note",
     openZotero: "在 Zotero 中选中",
     uncategorized: "未分类条目",
@@ -139,6 +315,32 @@ const FALLBACK = {
     lossBlockRef: "思源块引用与思源链接：在 Zotero 中无法跳转回思源",
     insertCitation: "插入文献引用",
     importAnnotations: "导入 PDF 标注",
+    importAttachments: "导入附件到思源",
+    attachmentImportDir: "附件导入目录",
+    attachmentImportDirTip: "相对思源工作空间 data 目录的导入位置，默认 assets/zotero；附件按文献条目 key 分子目录存放，重复导入不会产生重复文件；不在 assets/ 下会自动放到 assets/ 下，越界路径会被拒绝并回退到默认值。",
+    noAttachmentsToImport: "没有可导入的文件附件",
+    openPdf: "在 Zotero 中打开 PDF",
+    jumpToAnnotation: "跳回 PDF 标注…",
+    openZoteroLink: "在 Zotero 中打开该链接",
+    openInZotero: "在 Zotero 中打开",
+    paperDatabase: "文献数据库",
+    exportDocument: "导出文档",
+    recoverNote: "恢复 Note",
+    translatePdf: "翻译 PDF",
+    citationFormNumeric: "数字式 [1]",
+    citationFormAuthorDate: "作者-年份 (Author, 2020)",
+    citationFormNarrative: "叙述式 Author (2020)",
+    citationLinkBehavior: "引用链接点击行为",
+    citationLinkBehaviorTip: "左键点击正文里的引用链接时：仅信息卡（不唤起 Zotero）、Ctrl+点击才跳，或始终跳 Zotero。Ctrl/Cmd+点击在任何模式下都直接唤起 Zotero。",
+    citationLinkBehaviorCard: "仅信息卡（默认）",
+    citationLinkBehaviorCtrl: "Ctrl+点击才跳",
+    citationLinkBehaviorAlways: "始终跳 Zotero",
+    annotationPickerTitle: "PDF 标注",
+    openAnnotation: "打开标注",
+    openAttachmentPdf: "打开 PDF",
+    noPdfAttachment: "未找到 PDF 附件。",
+    noBoundDocument: "当前文档没有绑定 Zotero 文献。",
+    openPaperPdf: "打开本篇 PDF",
     exportContent: "导出引用或当前文档",
     bibliographyHeading: "参考文献",
     undoCitation: "撤销上一次引用操作",
@@ -150,19 +352,449 @@ const FALLBACK = {
     environmentCheck: "环境自检",
     replayOnboarding: "重新播放使用引导",
     noCitationFound: "没有找到引用",
-    citationMissingItem: "该条目已不在 Zotero 文库中"
+    citationMissingItem: "该条目已不在 Zotero 文库中",
+    readStatus: "阅读状态",
+    readStatusUnset: "未设置",
+    readProgressUnset: "未设置",
+    readingSyncEnabled: "自动同步阅读进度",
+    readingSyncEnabledTip: "打开论文首页、打开笔记或刷新 Dock 列表时，从 Zotero 读取最近阅读页码并换算成百分比，自动更新阅读状态与进度；Zotero 不可达或没有可靠进度时保持原值，不会用 0 或空值覆盖。",
+    readingStartPercent: "进入「在读」的进度阈值（%）",
+    readingStartPercentTip: "进度达到该百分比且未达到已读阈值时标记为在读；0% 始终为未读。需不大于已读阈值。",
+    readingDonePercent: "进入「已读」的进度阈值（%）",
+    readingDonePercentTip: "进度达到该百分比时标记为已读。自动同步得到的有效进度会覆盖手动设置；关闭自动同步或 Zotero 无可靠进度时保留手动设置。",
+    readStatusUnread: "未读",
+    readStatusReading: "在读",
+    readStatusRead: "已读",
+    readStatusShelved: "搁置",
+    readProgress: "阅读进度",
+    readProgressHint: "进度 0–100；留 0 表示尚未开始。",
+    readFilter: "状态筛选",
+    readFilterAll: "全部",
+    setReadState: "设置阅读状态…",
+    batchSetReadState: "批量设置状态",
+    readStateSaved: "已更新阅读状态",
+    readStatePendingDoc: "篇尚未绑定论文页，先存在插件缓存",
+    selectItem: "选择此文献",
+    selectedCount: "已选文献",
+    more: "更多",
+    moreItemActions: "更多文献操作",
+    readingStatistics: "阅读统计",
+    statsTotals: "总量",
+    statsLibraryItems: "文库条目",
+    statsBoundNotes: "已绑定论文页",
+    statsPaperDocs: "实际论文页文档",
+    statsPdfItems: "含 PDF 附件的条目",
+    statsAnnotations: "PDF 标注",
+    statsCitedItems: "被引用的文献",
+    statsCitationLinks: "引用链接总数",
+    statsStatusDistribution: "阅读状态分布",
+    statsRecentActivity: "近期行为",
+    statsActivityNoteCreated: "新建笔记",
+    statsActivityNoteSynced: "回传 Note",
+    statsActivityAnnotations: "导入标注",
+    statsActivityTranslation: "翻译 PDF",
+    statsActivityNote: "行为读记只保存在插件私有存储里，不会写进你的笔记本。",
+    statsCitationHeat: "引用热度",
+    statsNoCitations: "正文里还没有引用链接。",
+    statsCrossCheck: "核对口径",
+    statsCrossCheckTip: "「实际论文页文档」是思源里 Zotero 根文档下的论文页数量，应与「已绑定论文页」一致；「含 PDF 附件的条目」只统计带本地文件的 PDF，链接型附件不计，取自本地文库缓存，点「刷新文库」后更新。",
+    statsExportCsv: "导出统计 CSV",
+    statsExported: "统计已导出",
+    insertUnavailable: "当前思源版本的编辑器没有可用的插入接口。",
+    openDocumentFirst: "请先打开一篇文档再插入引用。",
+    selectCitationFirst: "请先在列表里勾选至少一篇文献，再点插入。",
+    relatedTab: "相关文献",
+    relatedTitle: "相关文献",
+    relatedOpen: "相关文献…",
+    relatedRefresh: "刷新相关文献",
+    relatedAdd: "添加关联",
+    relatedEmpty: "暂无相关文献。",
+    relatedMaxCandidates: "相关文献候选上限",
+    relatedMaxCandidatesTip: "论文页与 Note 的「相关文献」区最多列出多少条候选。",
+    relatedSimilarityThreshold: "相似度阈值",
+    relatedSimilarityThresholdTip: "共同作者、共享关键词、共享分类的命中数之和达到该值才算候选。",
+    relatedWriteBack: "回写 Zotero related",
+    relatedWriteBackTip: "默认关闭。开启后会把手动关联写回 Zotero 条目的 related 字段，冲突时报告而不覆盖。",
+    relationZotero: "Zotero 关联",
+    relationManual: "手动关联",
+    relationCitation: "同篇引用",
+    relationAuthors: "共同作者",
+    relationTags: "共享关键词",
+    relationCollections: "共享分类",
+    relationLink: "关联",
+    relatedSaved: "已更新相关文献",
+    relatedConflict: "关联块已被手动修改，未覆盖。",
+    relatedWriteBackConflict: "关联已保存，但回写 Zotero 时发现条目已被修改，未覆盖。",
+    relatedWriteBackFailed: "关联已保存，但回写 Zotero 失败，请检查写入密钥与 Zotero 连接。",
+    save: "保存",
+    importSuccess: "文库导入完成",
+    openParentFirst: "请先创建论文笔记。",
+    openNotePicker: "创建或打开 Zotero Note",
+    openZoteroDock: "打开 Zotero 文库",
+    syncConnectedCitations: "统一多页引用",
+    importPapers: "导入文献",
+    advancedImport: "检索或导入 PDF",
+    checkZoteroConnection: "检查 Zotero 连接",
+    openZoteroSettings: "打开 Zotero 笔记设置",
+    editItem: "编辑条目…",
+    deleteItem: "删除条目…",
+    editItemTitle: "编辑 Zotero 条目",
+    editLoading: "正在从 Zotero 读取条目…",
+    editLoadFailed: "读取条目失败",
+    editFieldTitle: "标题",
+    editFieldAuthors: "作者",
+    editFieldDate: "日期 / 年份",
+    editFieldJournal: "期刊",
+    editFieldProceedings: "会议论文集",
+    editFieldBookTitle: "书名",
+    editFieldUniversity: "授予单位",
+    editFieldInstitution: "机构",
+    editFieldPublisher: "出版社",
+    editFieldPlace: "出版地",
+    editFieldVolume: "卷",
+    editFieldIssue: "期",
+    editFieldPages: "页码",
+    editFieldDOI: "DOI",
+    editFieldISSN: "ISSN",
+    editFieldISBN: "ISBN",
+    editFieldURL: "链接",
+    editFieldLanguage: "语言",
+    editFieldAbstract: "摘要",
+    editFieldTags: "标签",
+    editAuthorsHint: "每行一位作者：姓, 名；没有逗号时整行作为单字段姓名。",
+    editTagsHint: "多个标签用逗号分隔。",
+    editConflictTitle: "Zotero 侧条目已被修改",
+    editConflictDetail: "为避免覆盖别人在 Zotero 里的修改，本次没有保存。你可以重新加载最新数据，或保留当前修改稍后处理。",
+    editReloadLatest: "重新加载最新数据",
+    editKeepMine: "保留我的修改",
+    editNoChanges: "没有需要保存的修改。",
+    itemSaved: "已写回 Zotero",
+    editFailed: "写回 Zotero 失败",
+    deleteItemTitle: "永久删除 Zotero 条目",
+    deletePermanentTitle: "永久删除，无法恢复",
+    deletePermanentDetail: "Zotero 本地删除会直接移除条目，不会进入回收站。",
+    deleteKeepsSiyuan: "会一并永久删除 Zotero 侧的附件与子条目；思源里的论文首页与笔记页会保留，只在论文首页受管区标注「Zotero 条目已删除」。",
+    deleteTargetItem: "要删除的条目",
+    deleteChildrenKnown: "将连带删除 Zotero 侧的附件 {attachments} 个、子条目（笔记等）{notes} 个。",
+    deleteChildrenUnknown: "将连带删除 Zotero 侧的附件与子条目（如有）。",
+    deleteConfirmCheck: "我确认要在 Zotero 中永久删除该条目及其附件与子条目，并知悉此操作不可恢复",
+    deleteConfirmTitleLabel: "请输入条目标题以确认永久删除",
+    deleteConfirmButton: "永久删除",
+    deleteFailed: "删除失败",
+    deleteConflict: "Zotero 侧条目已被修改，未执行删除；请取消后重新打开并确认最新版本。",
+    itemDeleted: "已永久删除 Zotero 条目",
+    deleteMissingVersion: "无法取得 Zotero 条目版本，已停止删除。",
+    deletedHomepageNotice: "Zotero 条目已删除",
+    deletedHomepageDetail: "该条目已从 Zotero 永久删除；思源中的论文首页与笔记内容已保留。",
+    relatedRemove: "移除关联",
+    relatedRemoved: "已移除关联",
+    resourcePage: "资源页",
+    resourceTabItems: "条目",
+    resourceTabAttachments: "附件",
+    resourceTabNotes: "笔记",
+    resourceSelectAll: "全选",
+    resourceSelectClear: "清空",
+    resourceSelected: "已选",
+    resourceImported: "已导入",
+    resourceNotImported: "未导入",
+    resourceLinkOnly: "仅链接，不可导入",
+    resourceTranslated: "译稿",
+    resourceNoteHome: "论文首页",
+    resourceNotePage: "笔记页",
+    resourceDeletedItem: "Zotero 条目已删除",
+    resourceEmptyItems: "暂无文献条目。",
+    resourceEmptyAttachments: "暂无 Zotero 附件。",
+    resourceEmptyNotes: "暂无思源里的论文首页或笔记页。",
+    resourceClose: "关闭",
+    resourceImportPreparing: "正在准备导入…",
+    resourceImportProgress: "正在导入 {current}/{total}：{name}",
+    resourceImportDone: "导入完成",
+    resourceImportSuccess: "成功",
+    resourceImportSkipped: "跳过",
+    resourceImportFailed: "失败",
+    resourceRefreshSummary: "刷新元数据：成功 {success}，跳过 {skipped}，失败 {failed}",
+    resourceOpenFailed: "有 {count} 篇文献打开失败",
+    deleteBatchTarget: "将永久删除以下 {count} 个条目：",
+    deleteBatchConfirmCheck: "我确认要在 Zotero 中永久删除以上 {count} 个条目及其附件与子条目，并知悉此操作不可恢复",
+    deleteBatchConfirmPhrase: "永久删除 {count} 个条目",
+    deleteBatchConfirmTitleLabel: "请输入「{phrase}」以确认永久删除",
+    deleteBatchDeleted: "已永久删除 Zotero 条目 {count} 个",
+    deleteRunning: "正在删除…",
+    deletePartialTitle: "部分删除未完成",
+    deletePartialFailure: "已删除 {deleted} 个条目；{title}（{key}）未删除：{reason}"
 };
 const PLUGIN_ICONS = `
 <symbol id="zoteroNotesIconNote" viewBox="0 0 16 16"><path d="M4 1.5h5.3L13 5.2v8.3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M9.3 1.5V5.2H13" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M5.8 11.4h4.4M5.8 8.7h4.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></symbol>
 <symbol id="zoteroNotesIconRefresh" viewBox="0 0 16 16"><path d="M13.4 8a5.4 5.4 0 1 1-1.58-3.82" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M13.6 1.7v2.8h-2.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
 <symbol id="zoteroNotesIconUpload" viewBox="0 0 16 16"><path d="M8 10.4V3.4M5 6.4l3-3 3 3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.6 10.8v1.7a1 1 0 0 0 1 1h8.8a1 1 0 0 0 1-1v-1.7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></symbol>
-<symbol id="zoteroNotesIconZotero" viewBox="0 0 16 16"><path d="M3.2 2.5h9.6v1.9L7 12.4h5.8v1.9H3.2v-1.9L9 4.4H3.2z" fill="currentColor"/></symbol>`;
+<symbol id="zoteroNotesIconZotero" viewBox="0 0 16 16"><path d="M3.2 2.5h9.6v1.9L7 12.4h5.8v1.9H3.2v-1.9L9 4.4H3.2z" fill="currentColor"/></symbol>
+<symbol id="zoteroNotesIconPdf" viewBox="0 0 16 16"><path d="M3.2 1.8h6l3.6 3.6v8.8a1 1 0 0 1-1 1H3.2a1 1 0 0 1-1-1V2.8a1 1 0 0 1 1-1z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M9.2 1.8v3.6h3.6" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M4.9 12.8V8.3h1.4a1.15 1.15 0 0 1 0 2.3H4.9" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="zoteroNotesIconAnnotation" viewBox="0 0 16 16"><path d="M3.1 12.9l.9-3.1 6.6-6.6a1.2 1.2 0 0 1 1.7 0l.5.5a1.2 1.2 0 0 1 0 1.7L6.2 12z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M9.8 4l2.2 2.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><path d="M3.1 12.9l3.1-.9" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></symbol>`;
 
 function element(tag, className, content) {
     const result = document.createElement(tag);
     if (className) result.className = className;
     if (content !== undefined && content !== null) result.textContent = String(content);
     return result;
+}
+
+// 宿主菜单项的图标是 <use xlink:href="#iconX">；宿主没有 iconNote/iconZotero/iconText，
+// 这三个改用插件自带的 symbol 或语义相近的宿主图标，否则补进菜单的入口会没有图标。
+const MENU_ICON_ALIASES = {
+    iconNote: "zoteroNotesIconNote",
+    iconZotero: "zoteroNotesIconZotero",
+    iconText: "iconFont",
+    iconTrash: "iconTrashcan"
+};
+
+function resolveMenuIcon(icon) {
+    const name = String(icon || "").trim().replace(/^#/, "");
+    if (!name) return "";
+    return MENU_ICON_ALIASES[name] || name;
+}
+
+function menuIconHref(icon) {
+    const name = resolveMenuIcon(icon);
+    return name ? `#${name}` : "";
+}
+
+// 阅读状态由插件侧维护（Zotero 没有这个概念）：状态是枚举，进度是 0–100 的整数。
+// 落点以论文页文档属性为准，插件私有存储只做缓存。
+function normalizeReadStatus(value) {
+    const raw = cleanText(value).toLocaleLowerCase();
+    return READ_STATUSES.includes(raw) ? raw : "";
+}
+
+function normalizeReadProgress(value) {
+    if (value === null || value === undefined) return null;
+    const text = String(value).trim();
+    if (!text) return null;
+    const numeric = Number(text);
+    if (!Number.isFinite(numeric)) return null;
+    return Math.min(100, Math.max(0, Math.round(numeric)));
+}
+
+function readStateFromAttrs(attrs) {
+    return {
+        status: normalizeReadStatus(attrs?.[ATTR_READ_STATUS]),
+        progress: normalizeReadProgress(attrs?.[ATTR_READ_PROGRESS])
+    };
+}
+
+function normalizeReadingStateCache(raw) {
+    const result = {};
+    // 缓存文件损坏成数组时不能按索引生成 "0"/"1" 这样的假键。
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return result;
+    for (const [key, value] of Object.entries(raw)) {
+        if (!key || !value || typeof value !== "object") continue;
+        result[key] = {
+            status: normalizeReadStatus(value.status),
+            progress: normalizeReadProgress(value.progress),
+            updatedAt: Number(value.updatedAt) || 0
+        };
+    }
+    return result;
+}
+
+// Zotero 不存百分比：按 (lastPageIndex + 1) / totalPages 四舍五入得到 0–100。
+// lastPageIndex 是 0 起始的页索引，totalPages 来自 Zotero 自己的全文索引元数据。
+function computeReadingProgress(lastPageIndex, totalPages) {
+    if (lastPageIndex === null || lastPageIndex === undefined || lastPageIndex === "") return null;
+    if (totalPages === null || totalPages === undefined || totalPages === "") return null;
+    const index = Number(lastPageIndex);
+    const total = Number(totalPages);
+    if (!Number.isFinite(index) || !Number.isFinite(total)) return null;
+    if (!Number.isInteger(index) || !Number.isInteger(total)) return null;
+    if (index < 0 || total < 1) return null;
+    const page = Math.min(total, index + 1);
+    return Math.min(100, Math.max(0, Math.round((page / total) * 100)));
+}
+
+function deriveReadStatusFromProgress(progress, settings) {
+    const value = normalizeReadProgress(progress);
+    if (value === null) return "";
+    if (value <= 0) return "unread";
+    const done = clampInteger(settings?.readingDonePercent, 1, 100, DEFAULT_SETTINGS.readingDonePercent);
+    const start = Math.min(clampInteger(settings?.readingStartPercent, 1, 100, DEFAULT_SETTINGS.readingStartPercent), done);
+    if (value >= done) return "read";
+    if (value >= start) return "reading";
+    return "unread";
+}
+
+// /settings 里只有 lastPageIndex_u_<附件 key>（PDF 为数字页索引，EPUB 为 CFI 字符串）是可信的阅读进度来源。
+function parseLastPageIndexSettings(raw) {
+    let payload = raw;
+    if (typeof payload === "string") {
+        try { payload = JSON.parse(payload); } catch { return new Map(); }
+    }
+    if (payload && typeof payload === "object" && !Array.isArray(payload) && payload.data && typeof payload.data === "object") {
+        const hasDirect = Object.keys(payload).some((name) => /^lastPageIndex_[ug]_/.test(name));
+        if (!hasDirect) payload = payload.data;
+    }
+    const result = new Map();
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return result;
+    for (const [name, entry] of Object.entries(payload)) {
+        const match = /^lastPageIndex_[ug]_([A-Za-z0-9]+)$/.exec(String(name));
+        if (!match) continue;
+        const value = entry && typeof entry === "object" && !Array.isArray(entry) && Object.prototype.hasOwnProperty.call(entry, "value")
+            ? entry.value
+            : entry;
+        if (typeof value === "number" && Number.isFinite(value) && value >= 0) result.set(match[1], Math.floor(value));
+        else if (typeof value === "string" && /^\d+$/.test(value.trim())) result.set(match[1], Number(value.trim()));
+    }
+    return result;
+}
+
+const ACTIVITY_TYPES = ["note-created", "note-synced", "annotations-imported", "translation"];
+const ACTIVITY_LABEL_KEYS = {
+    "note-created": "statsActivityNoteCreated",
+    "note-synced": "statsActivityNoteSynced",
+    "annotations-imported": "statsActivityAnnotations",
+    translation: "statsActivityTranslation"
+};
+const ACTIVITY_RETENTION_DAYS = 90;
+const ACTIVITY_WINDOW_DAYS = 30;
+const CITATION_LINK_SOURCE = "zotero:\\/\\/select\\/library\\/items\\/([A-Za-z0-9]+)";
+const CITATION_LINK_HREF = /\]\((zotero:\/\/select\/library\/items\/[^)\s]+)\)/g;
+
+function isEscapedAt(text, index) {
+    let backslashes = 0;
+    for (let i = index - 1; i >= 0 && text[i] === "\\"; i -= 1) backslashes += 1;
+    return backslashes % 2 === 1;
+}
+
+// 引用链接的标签里可能带方括号：数字形态在 kramdown 与导出 Markdown 里写成 [\[1\]]，重编号时又写成 [[1]]。
+// 旧的 \[([^\]\n]*)\]\(…\) 两种都匹配不到，而且会把同一行里相邻的两个链接并成一个。
+// 这里先定位 ](zotero://…) 再向前按括号配对找标签起点，标签内的转义方括号不参与配对。
+function findCitationLabelStart(text, closeIndex) {
+    let depth = 1;
+    for (let i = closeIndex - 1; i >= 0; i -= 1) {
+        const char = text[i];
+        if (char === "\n") return -1;
+        if ((char === "]" || char === "[") && !isEscapedAt(text, i)) {
+            depth += char === "]" ? 1 : -1;
+            if (depth === 0) return i;
+        }
+    }
+    return -1;
+}
+
+function findCitationLinks(markdown) {
+    const text = String(markdown || "");
+    const links = [];
+    const pattern = new RegExp(CITATION_LINK_HREF.source, "g");
+    let match;
+    while ((match = pattern.exec(text))) {
+        const closeIndex = match.index;
+        const openIndex = findCitationLabelStart(text, closeIndex);
+        if (openIndex < 0) continue;
+        links.push({
+            start: openIndex,
+            end: closeIndex + match[0].length,
+            label: text.slice(openIndex + 1, closeIndex),
+            href: match[1]
+        });
+    }
+    return links;
+}
+
+function unescapeCitationLabel(label) {
+    return String(label || "").replace(/\\(.)/g, "$1");
+}
+
+// 逐个替换链接；replacer 返回 null 表示保持原样。从后往前替换，前面的偏移才不会变。
+function replaceCitationLinks(markdown, replacer) {
+    const text = String(markdown || "");
+    const links = findCitationLinks(text);
+    let result = text;
+    for (let i = links.length - 1; i >= 0; i -= 1) {
+        const link = links[i];
+        const replacement = replacer(link);
+        if (replacement === null || replacement === undefined) continue;
+        result = result.slice(0, link.start) + replacement + result.slice(link.end);
+    }
+    return result;
+}
+
+function normalizeActivityLog(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw
+        .filter((entry) => entry && typeof entry === "object" && ACTIVITY_TYPES.includes(entry.type) && Number.isFinite(Number(entry.at)))
+        .map((entry) => ({ type: entry.type, at: Number(entry.at) }));
+}
+
+function pruneActivityLog(entries, now, retentionDays = ACTIVITY_RETENTION_DAYS) {
+    const cutoff = now - retentionDays * 86400000;
+    return normalizeActivityLog(entries).filter((entry) => entry.at >= cutoff);
+}
+
+function summarizeActivity(entries, now, windowDays = ACTIVITY_WINDOW_DAYS) {
+    const since = now - windowDays * 86400000;
+    const counts = {};
+    ACTIVITY_TYPES.forEach((type) => { counts[type] = 0; });
+    normalizeActivityLog(entries).forEach((entry) => {
+        if (entry.at >= since && entry.at <= now) counts[entry.type] += 1;
+    });
+    const total = ACTIVITY_TYPES.reduce((sum, type) => sum + counts[type], 0);
+    return { windowDays, since, counts, total };
+}
+
+function summarizeReadStatus(items, stateOf) {
+    const counts = { unread: 0, reading: 0, read: 0, shelved: 0, unset: 0 };
+    const rows = Array.isArray(items) ? items : [];
+    rows.forEach((item) => {
+        const status = normalizeReadStatus(stateOf ? stateOf(item.key) : "");
+        if (status) counts[status] += 1;
+        else counts.unset += 1;
+    });
+    return { ...counts, total: rows.length };
+}
+
+function countCitationKeys(markdowns) {
+    const counts = {};
+    const pattern = new RegExp(CITATION_LINK_SOURCE, "g");
+    (Array.isArray(markdowns) ? markdowns : []).forEach((markdown) => {
+        const text = String(markdown || "");
+        pattern.lastIndex = 0;
+        let match = pattern.exec(text);
+        while (match) {
+            counts[match[1]] = (counts[match[1]] || 0) + 1;
+            match = pattern.exec(text);
+        }
+    });
+    return counts;
+}
+
+function csvCell(value) {
+    const text = value === null || value === undefined ? "" : String(value);
+    return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function buildStatisticsCsv(rows) {
+    const lines = [["分类", "指标", "数值"].join(",")];
+    (Array.isArray(rows) ? rows : []).forEach((row) => lines.push(row.map(csvCell).join(",")));
+    return `${lines.join("\n")}\n`;
+}
+
+function statisticsExportPath(now = Date.now()) {
+    const stamp = new Date(now).toISOString().replace(/[:.]/g, "-");
+    return `/data/storage/petal/${PLUGIN_NAME}/exports/reading-stats-${stamp}.csv`;
+}
+
+function escapeHTML(value) {
+    const text = value === null || value === undefined ? "" : String(value);
+    return text.replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[character]));
+}
+
+function sqlQuote(value) {
+    return String(value === null || value === undefined ? "" : value).replace(/'/g, "''");
+}
+
+function readStateAttrs(state) {
+    return {
+        [ATTR_READ_STATUS]: state?.status || "",
+        [ATTR_READ_PROGRESS]: state?.progress === null || state?.progress === undefined ? "" : String(state.progress)
+    };
 }
 
 function errorMessage(error) {
@@ -172,6 +804,259 @@ function errorMessage(error) {
 
 function cleanText(value) {
     return String(value ?? "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").trim();
+}
+
+const PDF2ZH_SERVER_ERROR_MESSAGES = {
+    API_CONFIG_MISSING: "翻译服务缺少必填配置（密钥或接口地址），请检查插件翻译设置与思源密钥库。",
+    API_AUTH_FAILED: "翻译服务认证失败：模型服务商拒绝了 API 密钥，请检查思源密钥库中的密钥是否正确。",
+    API_MODEL_REQUIRED: "翻译服务缺少模型名称，请在插件设置的「翻译」中填写模型。",
+    API_URL_INVALID: "翻译服务接口地址无效，请在插件设置的「翻译」中填写有效的 http/https 地址。"
+};
+
+function pdf2zhServerTargetLang(value) {
+    const raw = cleanText(value);
+    const normalized = raw.toLowerCase();
+    if (!normalized || normalized === "zh" || normalized === "zh-cn" || normalized === "zh_cn") return "zh-CN";
+    if (normalized === "zh-tw" || normalized === "zh_tw") return "zh-TW";
+    return raw;
+}
+
+function translationAbortError(message = "翻译已取消") {
+    const error = new Error(message);
+    error.name = "AbortError";
+    return error;
+}
+
+// 附件导入目录相对于思源工作空间的 data 目录。规范化后必须落在 assets/ 下，
+// 这样返回的路径就是思源可直接引用的 assets 相对路径；任何越界写法回退到默认目录。
+function normalizeAttachmentImportDir(value) {
+    const fallback = DEFAULT_ATTACHMENT_IMPORT_DIR;
+    const raw = typeof value === "string" ? value.trim() : "";
+    if (!raw) return fallback;
+    const normalized = raw.replace(/\\/g, "/");
+    if (/^[A-Za-z]:(?:\/|$)/.test(normalized) || normalized.startsWith("//")) return fallback;
+    const segments = [];
+    for (const part of normalized.split("/")) {
+        let segment = part.trim();
+        if (!segment || segment === ".") continue;
+        if (segment === "..") return fallback;
+        segment = segment.replace(/[. ]+$/g, "");
+        if (!segment) continue;
+        if (segment === "..") return fallback;
+        if (/[<>:"|?*\u0000-\u001f]/.test(segment)) return fallback;
+        segments.push(segment);
+    }
+    if (!segments.length) return fallback;
+    if (segments[0].toLowerCase() !== "assets") segments.unshift("assets");
+    return segments.join("/");
+}
+
+function safeAttachmentFilename(filename, fallback = "attachment") {
+    const raw = String(filename || "").replace(/\\/g, "/");
+    let base = raw.split("/").filter(Boolean).pop() || "";
+    base = base.replace(/[<>:"|?*\u0000-\u001f]/g, "_").replace(/\s+/g, " ").trim().replace(/[. ]+$/g, "");
+    if (!base || base === "." || base === "..") base = fallback;
+    if (base.length > 160) {
+        const dot = base.lastIndexOf(".");
+        const ext = dot > 0 && base.length - dot <= 12 ? base.slice(dot) : "";
+        base = base.slice(0, 160 - ext.length) + ext;
+    }
+    return base;
+}
+
+function safePathSegment(value, fallback = "item") {
+    const segment = String(value || "").trim()
+        .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
+        .replace(/^\.+/, "")
+        .replace(/[. ]+$/g, "");
+    if (!segment || segment === "." || segment === "..") return fallback;
+    return segment.slice(0, 80);
+}
+
+function attachmentMarkdownLink(assetPath, filename) {
+    const label = String(filename || String(assetPath || "").split("/").pop() || "attachment")
+        .replace(/\\/g, "\\\\")
+        .replace(/\[/g, "\\[")
+        .replace(/\]/g, "\\]");
+    const target = String(assetPath || "").replace(/ /g, "%20").replace(/\(/g, "%28").replace(/\)/g, "%29");
+    return `[${label}](${target})`;
+}
+
+function normalizeAttachmentLedger(raw) {
+    const entries = {};
+    const source = raw && typeof raw === "object" && raw.entries && typeof raw.entries === "object" ? raw.entries : {};
+    for (const [key, entry] of Object.entries(source)) {
+        if (!entry || typeof entry !== "object") continue;
+        const assetPath = cleanText(entry.assetPath).replace(/\\/g, "/").replace(/^\/+/, "");
+        const attachmentKey = cleanText(entry.attachmentKey);
+        if (!assetPath || !attachmentKey) continue;
+        entries[key] = {
+            attachmentKey,
+            itemKey: cleanText(entry.itemKey),
+            serverID: cleanText(entry.serverID),
+            assetPath,
+            filename: cleanText(entry.filename) || assetPath.split("/").pop(),
+            importedFilename: cleanText(entry.importedFilename) || assetPath.split("/").pop(),
+            size: Number(entry.size) || 0,
+            hash: cleanText(entry.hash),
+            sourceModified: Number(entry.sourceModified) || 0,
+            importedAt: Number(entry.importedAt) || 0,
+            translation: entry.translation === true
+        };
+    }
+    return { version: 1, entries };
+}
+
+function homeManagedMarkdown(markdown) {
+    return `{{{row\n${String(markdown || "").trim()}\n}}}`;
+}
+
+function isLegacyHomepageBlocks(blocks, item) {
+    const list = (Array.isArray(blocks) ? blocks : []).filter(Boolean);
+    if (!list.length) return false;
+    const type = (block) => cleanText(block.type);
+    const markdown = (block) => String(block.markdown || "").trim();
+    const plain = (block) => String(block.content || "").replace(/[\u200b\ufeff]/g, "").replace(/\s+/g, " ").trim();
+    const isHeading = (block, text) => type(block) === "h" && markdown(block).replace(/^#+\s*/, "").trim() === text;
+    let index = 0;
+    if (index < list.length && type(list[index]) === "p" && /^\[Note\]\(siyuan:\/\/blocks\/[^)]+\)$/.test(markdown(list[index]))) index += 1;
+    if (index >= list.length || !isHeading(list[index], "基本信息")) return false;
+    index += 1;
+    const quote = list[index];
+    if (!quote || type(quote) !== "b") return false;
+    const quoteLines = markdown(quote).split("\n").map((line) => line.trim()).filter(Boolean);
+    const labels = ["标题", "作者", "年份", "期刊", "DOI"];
+    if (quoteLines.length !== labels.length) return false;
+    if (!labels.every((label, i) => new RegExp(`^> - \\*\\*${label}：\\*\\*`).test(quoteLines[i]))) return false;
+    index += 1;
+    if (index >= list.length || !isHeading(list[index], "概要")) return false;
+    index += 1;
+    const abstractBlocks = [];
+    while (index < list.length && type(list[index]) === "p") {
+        abstractBlocks.push(list[index]);
+        index += 1;
+    }
+    const expectedAbstract = cleanText(item?.data?.abstractNote || "").replace(/\s+/g, " ").trim();
+    const actualAbstract = abstractBlocks.map(plain).filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
+    if (expectedAbstract !== actualAbstract) return false;
+    if (index >= list.length || !isHeading(list[index], "标签")) return false;
+    index += 1;
+    if (index < list.length && type(list[index]) === "l") index += 1;
+    if (index >= list.length || !isHeading(list[index], "文件")) return false;
+    index += 1;
+    const table = list[index];
+    if (!table || type(table) !== "t") return false;
+    const tableHead = markdown(table).split("\n")[0].replace(/\s+/g, "");
+    if (tableHead !== "|文件名|本地绝对路径|在Zotero中选中附件|在Zotero中直接打开|") return false;
+    index += 1;
+    return index === list.length;
+}
+
+function normalizeDocMarkdown(markdown) {
+    // 思源导出会附加 YAML 头、文档标题、脚注定义，并把表格/下划线重新排版；
+    // 这里统一去掉这些导出痕迹，只比较正文语义，供「旧首页是否纯插件生成」判断使用。
+    let text = String(markdown || "")
+        .replace(/\r\n/g, "\n")
+        .replace(/[\u200b\ufeff]/g, "");
+    let title = "";
+    const frontMatter = /^---\n([\s\S]*?)\n---\n/.exec(text);
+    if (frontMatter) {
+        const titleMatch = /^title:\s*(.+?)\s*$/m.exec(frontMatter[1]);
+        if (titleMatch) title = titleMatch[1];
+        text = text.slice(frontMatter[0].length);
+    }
+    const lines = [];
+    let inFootnote = false;
+    for (const line of text.split("\n")) {
+        if (/^\[\^[^\]]+\]:/.test(line)) {
+            inFootnote = true;
+            continue;
+        }
+        if (inFootnote) {
+            if (/^\s+\S/.test(line) || !line.trim()) continue;
+            inFootnote = false;
+        }
+        lines.push(line);
+    }
+    let normalized = lines.map((line) => line.replace(/\[\^[^\]]+\]/g, "")).join("\n");
+    if (title) {
+        const trimmed = normalized.replace(/^\n+/, "");
+        const heading = `# ${title}`;
+        if (trimmed === heading) normalized = "";
+        else if (trimmed.startsWith(`${heading}\n`)) normalized = trimmed.slice(heading.length + 1);
+        else normalized = trimmed;
+    }
+    normalized = normalized
+        .replace(/\\([\\`*_{}\[\]()#+\-.!|>~])/g, "$1")
+        .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1");
+    return normalized
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => {
+            if (!line) return false;
+            return !(/^\|?[\s:|-]+\|?$/.test(line) && line.includes("-"));
+        })
+        .map((line) => {
+            if (line.startsWith("|") && line.endsWith("|")) {
+                return `|${line.slice(1, -1).split("|").map((cell) => cell.trim().replace(/\s+/g, " ")).join("|")}|`;
+            }
+            return line.replace(/\s+/g, " ");
+        })
+        .join("\n");
+}
+
+function formatByteSize(value) {
+    const bytes = Number(value) || 0;
+    if (bytes <= 0) return "";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatLocalTimestamp(date = new Date()) {
+    const pad = (value) => String(value).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function filePathFromZoteroUrl(raw) {
+    const value = String(raw || "").trim();
+    if (!value) return "";
+    if (!/^file:\/\//i.test(value)) return value;
+    try {
+        let filePath = decodeURIComponent(new URL(value).pathname).replace(/^\/+/, "");
+        if (!/^[A-Za-z]:\//.test(filePath) && /^file:\/\/\//i.test(value)) filePath = `/${filePath}`.replace(/^\/\//, "/");
+        return filePath;
+    } catch {
+        return value.replace(/^file:\/\//i, "");
+    }
+}
+
+// 轻量 PDF 页数估算：优先读 /Type /Pages 下的 /Count，读不到就数 /Type /Page 对象数。
+// 只用于首页展示，解析失败返回 0（显示为「-」），不阻塞元数据刷新。
+function pdfPageCountFromBytes(bytes) {
+    if (!bytes || !bytes.byteLength) return 0;
+    const limit = Math.min(bytes.byteLength, 64 * 1024 * 1024);
+    const text = new TextDecoder("latin1").decode(bytes.subarray(0, limit));
+    let pages = 0;
+    for (const match of text.matchAll(/\/Type\s*\/Pages\b([\s\S]{0,400}?)\/Count\s+(\d+)/g)) {
+        pages = Math.max(pages, Number(match[2]) || 0);
+    }
+    if (pages) return pages;
+    for (const match of text.matchAll(/\/Count\s+(\d+)[\s\S]{0,400}?\/Type\s*\/Pages\b/g)) {
+        pages = Math.max(pages, Number(match[1]) || 0);
+    }
+    if (pages) return pages;
+    const singles = [...text.matchAll(/\/Type\s*\/Page(?!s)\b/g)].length;
+    return singles > 0 ? singles : 0;
+}
+
+function isTranslationFilename(value) {
+    const text = String(value || "").toLowerCase();
+    if (!text) return false;
+    if (/(?:-mono|-dual)\.pdf$/i.test(text.trim())) return true;
+    if (/\.zh(?:-cn)?\.pdf$/i.test(text.trim())) return true;
+    return /[\._-]zh(?:-cn)?[\._-]/.test(text) && /\.pdf/.test(text);
 }
 
 function markdownText(value) {
@@ -219,6 +1104,129 @@ function itemTitle(item) {
 function itemYear(item) {
     const match = cleanText(item?.data?.date).match(/(?:19|20)\d{2}/);
     return match ? match[0] : "";
+}
+
+const ITEM_EDITOR_FIELDS = [
+    { key: "title", labelKey: "editFieldTitle", kind: "text" },
+    { key: "creators", labelKey: "editFieldAuthors", kind: "creators" },
+    { key: "date", labelKey: "editFieldDate", kind: "text" },
+    { key: "publicationTitle", labelKey: "editFieldJournal", kind: "text" },
+    { key: "proceedingsTitle", labelKey: "editFieldProceedings", kind: "text" },
+    { key: "bookTitle", labelKey: "editFieldBookTitle", kind: "text" },
+    { key: "university", labelKey: "editFieldUniversity", kind: "text" },
+    { key: "institution", labelKey: "editFieldInstitution", kind: "text" },
+    { key: "publisher", labelKey: "editFieldPublisher", kind: "text" },
+    { key: "place", labelKey: "editFieldPlace", kind: "text" },
+    { key: "volume", labelKey: "editFieldVolume", kind: "text" },
+    { key: "issue", labelKey: "editFieldIssue", kind: "text" },
+    { key: "pages", labelKey: "editFieldPages", kind: "text" },
+    { key: "DOI", labelKey: "editFieldDOI", kind: "text" },
+    { key: "ISSN", labelKey: "editFieldISSN", kind: "text" },
+    { key: "ISBN", labelKey: "editFieldISBN", kind: "text" },
+    { key: "url", labelKey: "editFieldURL", kind: "text" },
+    { key: "language", labelKey: "editFieldLanguage", kind: "text" },
+    { key: "abstractNote", labelKey: "editFieldAbstract", kind: "textarea" },
+    { key: "tags", labelKey: "editFieldTags", kind: "tags" }
+];
+// Zotero 本地 API 的 /itemTypeFields 不可用时按条目类型回退到这些常用字段；
+// 只要接口返回了字段清单，就以接口为准（当前数据里已有值的字段始终展示，避免看不到旧值）。
+const FALLBACK_ITEM_TYPE_FIELDS = {
+    journalArticle: ["title", "creators", "date", "publicationTitle", "volume", "issue", "pages", "DOI", "ISSN", "url", "language", "abstractNote", "tags"],
+    book: ["title", "creators", "date", "publisher", "place", "ISBN", "volume", "pages", "url", "language", "abstractNote", "tags"],
+    bookSection: ["title", "creators", "date", "bookTitle", "publisher", "place", "pages", "ISBN", "url", "language", "abstractNote", "tags"],
+    conferencePaper: ["title", "creators", "date", "proceedingsTitle", "publisher", "place", "pages", "DOI", "url", "language", "abstractNote", "tags"],
+    thesis: ["title", "creators", "date", "university", "place", "url", "language", "abstractNote", "tags"],
+    report: ["title", "creators", "date", "institution", "place", "pages", "url", "language", "abstractNote", "tags"],
+    preprint: ["title", "creators", "date", "publisher", "DOI", "url", "language", "abstractNote", "tags"],
+    webpage: ["title", "creators", "date", "url", "language", "abstractNote", "tags"],
+    default: ["title", "creators", "date", "publicationTitle", "publisher", "DOI", "url", "language", "abstractNote", "tags"]
+};
+
+function itemEditFieldSpecs(itemType, data, supportedFields) {
+    const available = Array.isArray(supportedFields) && supportedFields.length ? new Set(supportedFields) : null;
+    const fallback = FALLBACK_ITEM_TYPE_FIELDS[itemType] || FALLBACK_ITEM_TYPE_FIELDS.default;
+    return ITEM_EDITOR_FIELDS.filter((spec) => {
+        if (spec.kind === "creators" || spec.kind === "tags") return true;
+        const hasValue = cleanText(data?.[spec.key]) !== "";
+        if (available) return available.has(spec.key) || hasValue;
+        return fallback.includes(spec.key) || hasValue;
+    });
+}
+
+function authorCreators(creators = []) {
+    return (Array.isArray(creators) ? creators : []).filter((creator) => !creator?.creatorType || creator.creatorType === "author");
+}
+
+function creatorTextLine(creator = {}) {
+    if (cleanText(creator.name)) return cleanText(creator.name);
+    const last = cleanText(creator.lastName);
+    const first = cleanText(creator.firstName);
+    return first ? `${last}, ${first}` : last;
+}
+
+function creatorsToText(creators = []) {
+    return authorCreators(creators).map(creatorTextLine).filter(Boolean).join("\n");
+}
+
+function parseCreatorsText(text, existing = []) {
+    const others = (Array.isArray(existing) ? existing : []).filter((creator) => creator?.creatorType && creator.creatorType !== "author");
+    const authors = String(text || "").split(/\r?\n/).map((line) => line.replace(/，/g, ",").trim()).filter(Boolean).map((line) => {
+        const comma = line.indexOf(",");
+        if (comma >= 0) {
+            const lastName = line.slice(0, comma).trim();
+            const firstName = line.slice(comma + 1).trim();
+            return firstName ? { creatorType: "author", lastName, firstName } : { creatorType: "author", lastName };
+        }
+        return { creatorType: "author", name: line };
+    });
+    return [...authors, ...others];
+}
+
+function tagsToText(tags = []) {
+    return (Array.isArray(tags) ? tags : []).map((tag) => cleanText(typeof tag === "string" ? tag : tag?.tag)).filter(Boolean).join(", ");
+}
+
+function parseTagsText(text, existing = []) {
+    const existingMap = new Map();
+    (Array.isArray(existing) ? existing : []).forEach((tag) => {
+        const name = cleanText(typeof tag === "string" ? tag : tag?.tag);
+        if (name && !existingMap.has(name)) existingMap.set(name, tag);
+    });
+    const seen = new Set();
+    const tags = [];
+    String(text || "").split(/[,，\n]/).map((tag) => tag.trim()).filter(Boolean).forEach((name) => {
+        if (seen.has(name)) return;
+        seen.add(name);
+        const previous = existingMap.get(name);
+        tags.push(previous && typeof previous === "object" && previous.type ? { tag: name, type: previous.type } : { tag: name });
+    });
+    return tags;
+}
+
+// 只把真正改动过的字段放进 PATCH 请求，避免把缓存里的旧值或 Zotero 不支持的字段写回去。
+function itemEditPatch(loaded, values) {
+    const patch = {};
+    const data = loaded?.data || {};
+    (loaded?.fields || []).forEach((spec) => {
+        const raw = values && Object.prototype.hasOwnProperty.call(values, spec.key) ? values[spec.key] : "";
+        if (spec.kind === "creators") {
+            const text = String(raw ?? "").replace(/\r\n/g, "\n").trim();
+            if (text === creatorsToText(data.creators).trim()) return;
+            patch.creators = parseCreatorsText(text, data.creators);
+            return;
+        }
+        if (spec.kind === "tags") {
+            const next = parseTagsText(raw, data.tags);
+            const original = (Array.isArray(data.tags) ? data.tags : []).map((tag) => cleanText(typeof tag === "string" ? tag : tag?.tag)).filter(Boolean);
+            if (next.map((tag) => tag.tag).join("\u0000") === original.join("\u0000")) return;
+            patch.tags = next;
+            return;
+        }
+        const value = spec.key === "abstractNote" ? String(raw ?? "").replace(/\r\n/g, "\n").trim() : String(raw ?? "").trim();
+        const original = String(data[spec.key] ?? "").trim();
+        if (value !== original) patch[spec.key] = value;
+    });
+    return patch;
 }
 
 function itemAuthors(item) {
@@ -291,6 +1299,40 @@ function composeLibraryFromObjects(serverID, itemObjects, collectionObjects, imp
     };
 }
 
+// 读取 Zotero 的 Total-Results 响应头；响应对象没有 headers（或 headers 没有 get）时按「未知」处理，不能抛错。
+function totalResultsHeader(response) {
+    const value = response?.headers?.get?.("Total-Results");
+    return typeof value === "string" ? value : null;
+}
+
+// 「含 PDF 附件的条目」的口径：只有导入/链接的本地 PDF 才算，链接型（imported_url）不算。
+function isPdfAttachment(data) {
+    if (!data || typeof data !== "object") return false;
+    return cleanText(data.contentType) === "application/pdf" && ["imported_file", "linked_file"].includes(cleanText(data.linkMode));
+}
+
+// 文库缓存里已经带着全部附件（/items 不只返回顶层条目），所以这个集合可以完全离线算出来。
+// 缓存里一个附件都没有时返回 null，交给调用方回落到 Zotero 分页，避免把「缓存不全」误当成「零附件」。
+function pdfParentsFromItemObjects(itemObjects) {
+    if (!itemObjects || typeof itemObjects !== "object" || Array.isArray(itemObjects)) return null;
+    const values = Object.values(itemObjects);
+    const attachments = values.filter((item) => cleanText(item?.data?.itemType) === "attachment");
+    if (!attachments.length) return null;
+    const pdfParents = new Set();
+    attachments.forEach((attachment) => {
+        const data = attachment.data || {};
+        if (isPdfAttachment(data) && data.parentItem) pdfParents.add(data.parentItem);
+    });
+    return pdfParents;
+}
+
+// 缓存里附件记录有多少条；与 Zotero 的附件总数对账，用来识别「缓存只含部分附件」。
+// 注意与 isFileAttachment / pdfAttachments（打开 PDF、导入标注用）口径不同：这里只服务统计口径。
+function attachmentCountFromItemObjects(itemObjects) {
+    if (!itemObjects || typeof itemObjects !== "object" || Array.isArray(itemObjects)) return null;
+    return Object.values(itemObjects).filter((item) => cleanText(item?.data?.itemType) === "attachment").length;
+}
+
 function cacheToLibrary(cache) {
     if (!cache || typeof cache !== "object") return null;
     if (cache.itemObjects && cache.collectionObjects) {
@@ -340,9 +1382,24 @@ function collisionTitle(title, itemKey) {
     return title.endsWith(suffix) ? title : `${title} ${suffix}`;
 }
 
-function prepareNoteMarkdown(exported) {
-    return String(exported || "")
-        .replace(/^# Note(?:\r?\n){2}/, "")
+// 回传到 Zotero 时剥掉 Note 正文开头由模板写入的论文题名标题：
+// 同步会先写 <h1>SiYuan Note</h1> 标记，两个一级标题并存没有意义。
+// 只在标题文字与条目题名一致时才剥，避免误删用户自己写的首个标题。
+function stripLeadingTitleHeading(markdown, title) {
+    const expected = cleanText(title);
+    const text = String(markdown || "");
+    if (!expected) return text;
+    const match = /^[ \t\u3000]*#[ \t]+([^\n]*?)[ \t]*#*[ \t]*(?:\r?\n+|$)/.exec(text);
+    if (!match) return text;
+    if (cleanText(match[1]).toLocaleLowerCase() !== expected.toLocaleLowerCase()) return text;
+    return text.slice(match[0].length);
+}
+
+function prepareNoteMarkdown(exported, options = {}) {
+    return stripLeadingTitleHeading(
+        String(exported || "").replace(/^# Note(?:\r?\n){2}/, ""),
+        options.stripTitle
+    )
         .replace(/<p class="indent--\d+">([\s\S]*?)<\/p>/g, "$1")
         .replace(/[​-‍﻿]/g, "")
         .split(/\r?\n/)
@@ -377,6 +1434,18 @@ class ZoteroNotesPlugin extends Plugin {
         this.writeKeys = {};
         this.expanded = new Set();
         this.searchQuery = "";
+        this.readFilter = "all";
+        this.selectedItems = new Set();
+        this.readingState = {};
+        this.readingSyncAt = new Map();
+        this.readingSyncInflight = new Map();
+        this.readingSyncLibraryAt = 0;
+        this.lastPageIndexCache = null;
+        this.totalPagesCache = new Map();
+        this.toastIds = new Set();
+        this.activityLog = [];
+        this.relatedManual = {};
+        this.attachmentLedger = normalizeAttachmentLedger(null);
         this.operationQueue = Promise.resolve();
         this.refreshing = false;
         this.dockElement = null;
@@ -384,15 +1453,23 @@ class ZoteroNotesPlugin extends Plugin {
         this.noteSyncTimer = null;
         this.initTranslationState();
         this.addIcons(PLUGIN_ICONS);
-        const [settings, cache, bindings, writeKeys] = await Promise.all([
+        const [settings, cache, bindings, writeKeys, readingState, activityLog, relatedManual, attachmentLedger] = await Promise.all([
             this.loadData("settings.json"),
             this.loadData("library-cache.json"),
             this.loadData("bindings.json"),
-            this.loadData("zotero-write-keys.json")
+            this.loadData("zotero-write-keys.json"),
+            this.loadData("reading-state.json"),
+            this.loadData("activity-log.json"),
+            this.loadData("related-manual.json"),
+            this.loadData("attachment-ledger.json")
         ]);
         this.settings = this.normalizeSettings(settings);
         this.bindings = bindings && typeof bindings === "object" ? bindings : {};
         this.writeKeys = writeKeys && typeof writeKeys === "object" ? writeKeys : {};
+        this.readingState = normalizeReadingStateCache(readingState);
+        this.activityLog = normalizeActivityLog(activityLog);
+        this.relatedManual = normalizeManualRelations(relatedManual);
+        this.attachmentLedger = normalizeAttachmentLedger(attachmentLedger);
         const cachedLibrary = cacheToLibrary(cache);
         if (cachedLibrary) this.library = cachedLibrary;
         this.initSetting();
@@ -409,6 +1486,7 @@ class ZoteroNotesPlugin extends Plugin {
                 this.dockElement = dock.element;
                 this.buildDock();
                 this.render();
+                this.syncReadingProgressForLibrary();
             },
             destroy: () => {
                 this.dockElement = null;
@@ -425,10 +1503,16 @@ class ZoteroNotesPlugin extends Plugin {
         this.registerAgentActions();
         this.citationUndo = new Map();
         this.citationContext = null;
-        this.citationContextHandler = (event) => {
-            this.citationContext = this.citationContextAnchor(event);
-        };
-        if (typeof window !== "undefined") window.addEventListener("contextmenu", this.citationContextHandler, true);
+        this.zoteroLinkContext = null;
+        this.citationContextHandler = (event) => this.handleContextMenu(event);
+        this.zoteroLinkClickHandler = (event) => this.handleZoteroLinkClick(event);
+        if (typeof window !== "undefined") {
+            window.addEventListener("contextmenu", this.citationContextHandler, true);
+            window.addEventListener("click", this.zoteroLinkClickHandler, true);
+            this.toastDismissHandler = () => this.dismissToast();
+            window.addEventListener("pointerdown", this.toastDismissHandler, true);
+        }
+        this.registerHomepageEvents();
         this.startAutoSync();
     }
 
@@ -454,7 +1538,7 @@ class ZoteroNotesPlugin extends Plugin {
                 this.openExportDialog();
             })
         ];
-        const command = (operation) => () => Promise.resolve().then(operation).catch((error) => showMessage(errorMessage(error), 8000));
+        const command = (operation) => () => Promise.resolve().then(operation).catch((error) => this.notify(errorMessage(error), FAILURE_MESSAGE_MS));
         const commands = [
             ["insertCitation", () => this.openCitationSelector()],
             ["exportContent", () => this.openExportDialog()],
@@ -466,7 +1550,11 @@ class ZoteroNotesPlugin extends Plugin {
             ["checkZoteroConnection", () => this.checkZoteroConnection()],
             ["environmentCheck", () => this.openEnvironmentCheck()],
             ["replayOnboarding", () => this.openOnboarding()],
-            ["openZoteroSettings", () => this.openSetting()]
+            ["openPaperPdf", () => this.openActiveDocumentPdf()],
+            ["jumpToAnnotation", () => this.openActiveDocumentAnnotations()],
+            ["openZoteroSettings", () => this.openSetting()],
+            ["readingStatistics", () => this.openStatisticsDialog()],
+            ["resourcePage", () => this.openResourcePage()]
         ];
         for (const [langKey, operation] of commands) this.addCommand({ langKey, hotkey: "", callback: command(operation) });
         this.addCommand({ langKey: "undoCitation", hotkey: "Ctrl+Alt+Z", callback: command(() => this.undoLastCitation()) });
@@ -485,7 +1573,7 @@ class ZoteroNotesPlugin extends Plugin {
 
     openNotePicker() {
         const dialog = new Dialog({
-            title: "创建或打开 Zotero Note",
+            title: this.t("openNotePicker"),
             content: `<div class="b3-dialog__content siyuan-plugin-zotero-notes__dialog-body"><input class="b3-text-field fn__block" data-note-search placeholder="搜索标题、作者、年份或标签"/><div class="siyuan-plugin-zotero-notes__picker" data-note-results></div></div>`,
             width: "min(680px, calc(100vw - 24px))",
             height: "min(560px, calc(100dvh - 64px))"
@@ -515,6 +1603,13 @@ class ZoteroNotesPlugin extends Plugin {
 
     focusDock() {
         this.render();
+        if (this.library?.items?.length) this.syncReadingProgressForLibrary();
+        // Dock 面板关闭时，宿主的 dock 图标才是把面板唤出来的入口；已经打开时不能再点，否则会被切回去。
+        const items = typeof document !== "undefined" && typeof document.querySelectorAll === "function"
+            ? [...document.querySelectorAll(".dock__item")]
+            : [];
+        const dockItem = items.find((item) => String(item?.getAttribute?.("data-type") || "").endsWith("zotero-notes-dock"));
+        if (dockItem && !dockItem.classList?.contains?.("dock__item--active")) dockItem.click();
         this.dockElement?.focus?.();
     }
 
@@ -525,17 +1620,18 @@ class ZoteroNotesPlugin extends Plugin {
     }
 
     populateMainMenu(menu) {
-        menu.addItem({ icon: "iconBookmark", label: "打开 Zotero 文库", click: () => this.focusDock() });
-        menu.addItem({ icon: "iconNote", label: "创建或打开 Note", click: () => this.openNotePicker() });
+        menu.addItem({ icon: "iconBookmark", label: this.t("openZoteroDock"), click: () => this.focusDock() });
+        menu.addItem({ icon: "iconNote", label: this.t("openNotePicker"), click: () => this.openNotePicker() });
         menu.addItem({ icon: "iconRefresh", label: this.t("refresh"), click: () => this.refreshLibrary(true) });
         menu.addItem({ icon: "iconLink", label: this.t("insertCitation"), click: () => this.openCitationSelector() });
         menu.addItem({ icon: "iconDownload", label: this.t("exportContent"), click: () => this.openExportDialog() });
-        menu.addItem({ icon: "iconList", label: "统一多页引用 / Connected citations", click: () => this.enqueue(() => this.syncCurrentCitationTree()) });
-        menu.addItem({ icon: "iconDatabase", label: "文献数据库 / Paper database", click: () => this.enqueue(() => this.openPaperDatabase()) });
+        menu.addItem({ icon: "iconList", label: this.t("syncConnectedCitations"), click: () => this.enqueue(() => this.syncCurrentCitationTree()) });
+        menu.addItem({ icon: "iconDatabase", label: this.t("paperDatabase"), click: () => this.enqueue(() => this.openPaperDatabase()) });
+        menu.addItem({ icon: "iconGraph", label: this.t("readingStatistics"), click: () => this.enqueue(() => this.openStatisticsDialog()) });
         menu.addItem({ icon: "iconFolder", label: this.t("libraryManager"), click: () => this.openLibraryManager() });
         menu.addItem({ icon: "iconDownload", label: this.t("intakeTitle"), click: () => this.enqueue(() => this.intakeNewPapers()) });
-        menu.addItem({ icon: "iconUpload", label: "导入文献 / Import papers", click: () => this.openImportDialog() });
-        menu.addItem({ icon: "iconSearch", label: "检索 / PDF 导入", click: () => this.openAdvancedImportDialog() });
+        menu.addItem({ icon: "iconUpload", label: this.t("importPapers"), click: () => this.openImportDialog() });
+        menu.addItem({ icon: "iconSearch", label: this.t("advancedImport"), click: () => this.openAdvancedImportDialog() });
         menu.addItem({ icon: "iconSettings", label: this.t("settings"), click: () => this.openSetting() });
     }
 
@@ -572,45 +1668,130 @@ class ZoteroNotesPlugin extends Plugin {
         for (const [name, handler] of Object.entries(this.documentMenuHandlers)) this.eventBus.on(name, handler);
     }
 
+    handleContextMenu(event) {
+        this.citationContext = this.citationContextAnchor(event);
+        this.captureZoteroLink(event);
+        if (!this.freshZoteroLink() && this.isEditorContextMenu(event)) this.appendEditorMenuItems();
+    }
+
+    isEditorContextMenu(event) {
+        return !!event?.target?.closest?.(".protyle");
+    }
+
+    // 宿主的菜单项是 .b3-menu 直属 .b3-menu__items 里的 <button class="b3-menu__item">（图标 svg + .b3-menu__label）。
+    // 直接往 .b3-menu 上挂 div 会被撑成整行宽、也点不准，所以补项必须同构。
+    hostMenuItemsContainer(menu) {
+        const children = menu?.children ? [...menu.children] : [];
+        return children.find((child) => child?.classList?.contains?.("b3-menu__items")) || menu || null;
+    }
+
+    buildHostMenuItem(entry) {
+        const item = element("button", "b3-menu__item");
+        item.type = "button";
+        const href = menuIconHref(entry.icon);
+        if (href && typeof document.createElementNS === "function") {
+            const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+            svg.setAttribute("class", "b3-menu__icon");
+            const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+            use.setAttribute("href", href);
+            use.setAttribute("xlink:href", href);
+            svg.append(use);
+            item.append(svg);
+        }
+        item.append(element("span", "b3-menu__label", entry.label));
+        return item;
+    }
+
+    appendHostMenuEntries(menu, entries) {
+        const container = this.hostMenuItemsContainer(menu);
+        if (!container || typeof container.append !== "function") return 0;
+        const existing = [...menu.querySelectorAll(".b3-menu__label")].map((el) => (el.textContent || "").trim());
+        let added = 0;
+        entries.forEach((entry) => {
+            if (!entry?.label || existing.includes(entry.label)) return;
+            const item = this.buildHostMenuItem(entry);
+            item.addEventListener("click", () => {
+                entry.run();
+                this.closeHostMenu(menu);
+            });
+            container.append(item);
+            existing.push(entry.label);
+            added += 1;
+        });
+        return added;
+    }
+
+    // 思源 3.8.12 在编辑器块菜单上不再发出 open-menu-content，插件项只能像链接菜单那样补进已打开的菜单。
+    appendEditorMenuItems() {
+        const docId = getActiveEditor()?.protyle?.block?.rootID || "";
+        if (!docId) return;
+        setTimeout(() => {
+            if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
+            const menu = [...document.querySelectorAll(".b3-menu")].find((el) => el.getBoundingClientRect().width > 0);
+            if (!menu) return;
+            this.appendHostMenuEntries(menu, this.documentMenuEntries(docId).entries);
+        }, 0);
+    }
+
+    documentMenuEntries(docId, options = {}) {
+        const entries = [];
+        const bindingEntry = Object.entries(this.bindings).find(([, binding]) => binding.parentDocId === docId || binding.noteDocId === docId);
+        if (!bindingEntry) {
+            entries.push(
+                { icon: "iconLink", label: this.t("insertCitation"), run: () => this.openCitationSelector() },
+                { icon: "iconDownload", label: this.t("exportDocument"), run: () => this.openExportDialog() },
+                { icon: "iconList", label: this.t("syncConnectedCitations"), run: () => this.enqueue(() => this.syncConnectedCollection(docId)) }
+            );
+            return { entries, bindingKey: "" };
+        }
+        const [bindingKey, binding] = bindingEntry;
+        const item = this.library.items.find((candidate) => candidate.key === binding.itemKey);
+        if (!item) return { entries, bindingKey };
+        if (!options.skipInsertCitation) entries.push({ icon: "iconLink", label: this.t("insertCitation"), run: () => this.openCitationSelector() });
+        const needsRecovery = this.recoveryRequired.has(item.key);
+        entries.push(
+            { icon: "iconNote", label: needsRecovery ? this.t("recoverNote") : this.t("openNote"), run: () => this.enqueue(() => this.createOrOpen(item)) },
+            { icon: "iconRefresh", label: this.t("refreshMetadata"), run: () => this.enqueue(() => this.refreshMetadata(item)) },
+            { icon: "iconUpload", label: this.t("syncNote"), run: () => this.runDetached(() => this.previewNoteSync(item)) },
+            { icon: "iconNote", label: this.t("importAnnotations"), run: () => this.enqueue(() => this.importAnnotations(item)) },
+            { icon: "zoteroNotesIconPdf", label: this.t("openPdf"), run: () => this.runDetached(() => this.openItemPdf(item)) },
+            { icon: "zoteroNotesIconAnnotation", label: this.t("jumpToAnnotation"), run: () => this.runDetached(() => this.openAnnotationPicker(item)) },
+            { icon: "iconLanguage", label: this.t("translatePdf"), run: () => this.openTranslationDialog(item) },
+            { icon: "iconFolder", label: this.t("moveToLibrary"), run: () => this.openMoveLibraryDialog(item) },
+            { icon: "iconBookmark", label: this.t("setReadState"), run: () => this.openReadingStateDialog([item.key]) },
+            { icon: "iconEdit", label: this.t("editItem"), run: () => this.runDetached(() => this.openItemEditDialog(item)) },
+            { icon: "iconLink", label: this.t("relatedOpen"), run: () => this.openRelatedDialog(item) },
+            { icon: "iconZotero", label: this.t("openZotero"), run: () => window.open(`zotero://select/library/items/${item.key}`) },
+            { icon: "iconTrash", label: this.t("deleteItem"), run: () => this.runDetached(() => this.openDeleteItemDialog(item)) }
+        );
+        return { entries, bindingKey };
+    }
+
     async addDocumentMenuItems(docId, menu) {
         if (!docId || !menu) return;
         try {
+            const link = this.freshZoteroLink();
+            if (link) menu.addItem({ icon: resolveMenuIcon("iconZotero"), label: this.t("openZoteroLink"), click: () => this.openZoteroUri(link.href) });
             const anchor = this.freshCitationAnchor();
             if (anchor) {
                 anchor.docId = docId;
-                menu.addItem({ icon: "iconEdit", label: `${this.t("editCitation")}…`, click: () => this.enqueue(() => this.editCitationAt(anchor)) });
+                menu.addItem({ icon: resolveMenuIcon("iconEdit"), label: `${this.t("editCitation")}…`, click: () => this.enqueue(() => this.editCitationAt(anchor)) });
                 menu.addItem({
-                    icon: "iconText",
+                    icon: resolveMenuIcon("iconText"),
                     label: this.t("citationForm"),
                     submenu: [
-                        { label: "数字式 [1]", click: () => this.enqueue(() => this.setCitationFormAt(anchor, "numeric")) },
-                        { label: "作者-年份 (Author, 2020)", click: () => this.enqueue(() => this.setCitationFormAt(anchor, "author-date")) },
-                        { label: "叙述式 Author (2020)", click: () => this.enqueue(() => this.setCitationFormAt(anchor, "narrative")) }
+                        { label: this.t("citationFormNumeric"), click: () => this.enqueue(() => this.setCitationFormAt(anchor, "numeric")) },
+                        { label: this.t("citationFormAuthorDate"), click: () => this.enqueue(() => this.setCitationFormAt(anchor, "author-date")) },
+                        { label: this.t("citationFormNarrative"), click: () => this.enqueue(() => this.setCitationFormAt(anchor, "narrative")) }
                     ]
                 });
                 menu.addItem({ icon: "iconSettings", label: `${this.t("citationStyle")}…`, click: () => this.openCitationStyleDialog() });
                 menu.addItem({ icon: "iconDown", label: this.t("locateCitation"), click: () => this.enqueue(() => this.locateCitationInBibliography(anchor)) });
                 menu.addItem({ icon: "iconRefresh", label: this.t("refreshCitations"), click: () => this.enqueue(() => this.refreshDocumentCitations(docId)) });
             }
-            const bindingEntry = Object.entries(this.bindings).find(([, binding]) => binding.parentDocId === docId || binding.noteDocId === docId);
-            if (!bindingEntry) {
-                menu.addItem({ icon: "iconLink", label: "插入 Zotero 引用", click: () => this.openCitationSelector() });
-                menu.addItem({ icon: "iconDownload", label: "导出文档", click: () => this.openExportDialog() });
-                menu.addItem({ icon: "iconList", label: "统一多页引用", click: () => this.enqueue(() => this.syncConnectedCollection(docId)) });
-                return;
-            }
-            const [bindingKey, binding] = bindingEntry;
-            const item = this.library.items.find((candidate) => candidate.key === binding.itemKey);
-            if (!item) return;
-            if (!anchor) menu.addItem({ icon: "iconLink", label: "插入 Zotero 引用", click: () => this.openCitationSelector() });
-            const needsRecovery = this.recoveryRequired.has(item.key);
-            menu.addItem({ icon: "iconNote", label: needsRecovery ? "恢复 Note" : "打开 Note", click: () => this.enqueue(() => this.createOrOpen(item)) });
-            menu.addItem({ icon: "iconRefresh", label: this.t("refreshMetadata"), click: () => this.enqueue(() => this.refreshMetadata(item)) });
-            menu.addItem({ icon: "iconUpload", label: this.t("syncNote"), click: () => this.runDetached(() => this.previewNoteSync(item)) });
-            menu.addItem({ icon: "iconNote", label: this.t("importAnnotations"), click: () => this.enqueue(() => this.importAnnotations(item)) });
-            menu.addItem({ icon: "iconLanguage", label: "翻译 PDF", click: () => this.openTranslationDialog(item) });
-            menu.addItem({ icon: "iconZotero", label: this.t("openZotero"), click: () => window.open(`zotero://select/library/items/${item.key}`) });
-            this.lastDocumentMenuBinding = bindingKey;
+            const { entries, bindingKey } = this.documentMenuEntries(docId, { skipInsertCitation: !!anchor });
+            entries.forEach((entry) => menu.addItem({ icon: resolveMenuIcon(entry.icon), label: entry.label, click: entry.run }));
+            if (bindingKey) this.lastDocumentMenuBinding = bindingKey;
         } catch (error) {
             console.warn("Zotero document menu failed", errorMessage(error));
         }
@@ -742,7 +1923,7 @@ class ZoteroNotesPlugin extends Plugin {
                 },
                 required: ["itemKey", "mode"]
             },
-            description: "Translate a paper PDF using an existing pdf2zh executable. Args: {itemKey,mode:'mono'|'dual'}",
+            description: "Translate a paper PDF using the configured pdf2zh backend (CLI executable or local Zotero PDF2zh Server). Args: {itemKey,mode:'mono'|'dual'}",
             handler: async (args) => {
                 if (typeof args?.itemKey !== "string" || !["mono", "dual"].includes(args.mode)) return { error: "itemKey and mode are required" };
                 if (!this.library.items.some((item) => item.key === args.itemKey)) return { error: `文献 ${args.itemKey} 不存在于当前文库` };
@@ -797,14 +1978,16 @@ class ZoteroNotesPlugin extends Plugin {
     async onDataChanged() {
         const revision = (this.dataChangeRevision || 0) + 1;
         this.dataChangeRevision = revision;
-        const [settings, cache, bindings, writeKeys] = await Promise.all([
+        const [settings, cache, bindings, writeKeys, attachmentLedger] = await Promise.all([
             this.loadData("settings.json"),
             this.loadData("library-cache.json"),
             this.loadData("bindings.json"),
-            this.loadData("zotero-write-keys.json")
+            this.loadData("zotero-write-keys.json"),
+            this.loadData("attachment-ledger.json")
         ]);
         if (revision !== this.dataChangeRevision) return;
         this.settings = this.normalizeSettings(settings);
+        this.attachmentLedger = normalizeAttachmentLedger(attachmentLedger);
         this.bindings = { ...this.bindings, ...(bindings && typeof bindings === "object" ? bindings : {}) };
         this.writeKeys = writeKeys && typeof writeKeys === "object" ? writeKeys : {};
         this.library = cacheToLibrary(cache) || { serverID: "", collections: [], items: [], importedAt: 0 };
@@ -827,7 +2010,18 @@ class ZoteroNotesPlugin extends Plugin {
         this.eventBus?.off?.("GetFromPool", this.agentEventHandlers?.GetFromPool);
         this.eventBus?.off?.("Refresh", this.agentEventHandlers?.Refresh);
         for (const [name, handler] of Object.entries(this.documentMenuHandlers || {})) this.eventBus?.off?.(name, handler);
-        if (this.citationContextHandler && typeof window !== "undefined") window.removeEventListener("contextmenu", this.citationContextHandler, true);
+        if (this.homepageOpenHandler) {
+            this.eventBus?.off?.("loaded-protyle-dynamic", this.homepageOpenHandler);
+            this.eventBus?.off?.("loaded-protyle-static", this.homepageOpenHandler);
+        }
+        if (typeof window !== "undefined") {
+            if (this.citationContextHandler) window.removeEventListener("contextmenu", this.citationContextHandler, true);
+            if (this.zoteroLinkClickHandler) window.removeEventListener("click", this.zoteroLinkClickHandler, true);
+            if (this.toastDismissHandler) window.removeEventListener("pointerdown", this.toastDismissHandler, true);
+        }
+        this.dismissToast();
+        this.zoteroLinkContext = null;
+        this.closeCitationCard?.();
         this.citationUndo?.clear?.();
         this.citationContext = null;
         this.dockElement = null;
@@ -837,6 +2031,7 @@ class ZoteroNotesPlugin extends Plugin {
         const merged = { ...DEFAULT_SETTINGS, ...(settings || {}) };
         merged.notebook = typeof merged.notebook === "string" ? merged.notebook : "";
         merged.rootName = cleanText(merged.rootName) || DEFAULT_SETTINGS.rootName;
+        merged.attachmentImportDir = normalizeAttachmentImportDir(merged.attachmentImportDir);
         merged.autoImport = !!merged.autoImport;
         merged.authorLimit = clampInteger(merged.authorLimit, 0, 99, DEFAULT_SETTINGS.authorLimit);
         merged.librarySyncInterval = clampInteger(merged.librarySyncInterval, 0, 1440, DEFAULT_SETTINGS.librarySyncInterval);
@@ -853,11 +2048,31 @@ class ZoteroNotesPlugin extends Plugin {
         merged.translationDualConcurrency = clampInteger(merged.translationDualConcurrency, 1, 128, DEFAULT_SETTINGS.translationDualConcurrency);
         const secretNames = Array.isArray(merged.translationSecretNames) ? merged.translationSecretNames : String(merged.translationSecretNames || "").split(",");
         merged.translationSecretNames = [...new Set(secretNames.map((name) => String(name).trim()).filter((name) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)))];
+        merged.translationBackend = merged.translationBackend === "server" ? "server" : "cli";
+        merged.translationServerUrl = (cleanText(merged.translationServerUrl) || DEFAULT_SETTINGS.translationServerUrl).replace(/\/+$/, "");
+        merged.translationServerEngine = cleanText(merged.translationServerEngine) || DEFAULT_SETTINGS.translationServerEngine;
+        merged.translationServerService = cleanText(merged.translationServerService) || DEFAULT_SETTINGS.translationServerService;
+        merged.translationServerModel = cleanText(merged.translationServerModel) || DEFAULT_SETTINGS.translationServerModel;
+        const reasoningEffort = cleanText(merged.translationServerReasoningEffort).toLowerCase();
+        merged.translationServerReasoningEffort = REASONING_EFFORTS.includes(reasoningEffort) ? reasoningEffort : "";
+        merged.translationServerApiUrl = cleanText(merged.translationServerApiUrl) || DEFAULT_SETTINGS.translationServerApiUrl;
+        const serverSecretName = cleanText(merged.translationServerSecretName);
+        merged.translationServerSecretName = /^[A-Za-z_][A-Za-z0-9_]*$/.test(serverSecretName) ? serverSecretName : "";
+        merged.noteTemplate = typeof merged.noteTemplate === "string" ? merged.noteTemplate : DEFAULT_SETTINGS.noteTemplate;
+        merged.homeTemplate = typeof merged.homeTemplate === "string" && merged.homeTemplate.trim() ? merged.homeTemplate : DEFAULT_HOME_TEMPLATE;
+        merged.readingSyncEnabled = merged.readingSyncEnabled !== false;
+        merged.readingDonePercent = clampInteger(merged.readingDonePercent, 1, 100, DEFAULT_SETTINGS.readingDonePercent);
+        merged.readingStartPercent = clampInteger(merged.readingStartPercent, 1, 100, DEFAULT_SETTINGS.readingStartPercent);
+        if (merged.readingStartPercent > merged.readingDonePercent) merged.readingStartPercent = merged.readingDonePercent;
         merged.citationStyle = cleanText(merged.citationStyle) || DEFAULT_SETTINGS.citationStyle;
         merged.citationForm = CITATION_FORMS.includes(merged.citationForm) ? merged.citationForm : DEFAULT_SETTINGS.citationForm;
+        merged.citationLinkBehavior = CITATION_LINK_BEHAVIORS.includes(merged.citationLinkBehavior) ? merged.citationLinkBehavior : DEFAULT_SETTINGS.citationLinkBehavior;
         merged.bibliographyHeading = typeof merged.bibliographyHeading === "string" ? merged.bibliographyHeading : DEFAULT_SETTINGS.bibliographyHeading;
         merged.defaultPaperTags = typeof merged.defaultPaperTags === "string" ? merged.defaultPaperTags : "";
         merged.citeKeyFormat = cleanText(merged.citeKeyFormat) || DEFAULT_SETTINGS.citeKeyFormat;
+        merged.relatedMaxCandidates = clampInteger(merged.relatedMaxCandidates, 1, 50, DEFAULT_SETTINGS.relatedMaxCandidates);
+        merged.relatedSimilarityThreshold = clampInteger(merged.relatedSimilarityThreshold, 1, 20, DEFAULT_SETTINGS.relatedSimilarityThreshold);
+        merged.relatedWriteBack = !!merged.relatedWriteBack;
         merged.onboardingCompleted = !!merged.onboardingCompleted;
         return merged;
     }
@@ -922,7 +2137,7 @@ class ZoteroNotesPlugin extends Plugin {
                 const changed = await this.withOperationLock(binding.itemKey, async () => {
                     const item = this.library.items.find((candidate) => candidate.key === binding.itemKey);
                     const exported = String(await this.request("/api/lute/copyStdMarkdown", { id: binding.noteDocId }) || "");
-                    const markdown = prepareNoteMarkdown(exported);
+                    const markdown = prepareNoteMarkdown(exported, { stripTitle: itemTitle(item) });
                     const hash = stableHash(markdown);
                     if (hash === binding.noteHash) return false;
                     const converted = await this.request("/api/lute/md2html", { markdown, mode: "" });
@@ -984,7 +2199,7 @@ class ZoteroNotesPlugin extends Plugin {
                 }
             } catch (error) {
                 if (error.name !== "AbortError") {
-                    showMessage(`${this.t("migrationFailed")}: ${errorMessage(error)}`, 8000);
+                    this.notify(`${this.t("migrationFailed")}: ${errorMessage(error)}`, FAILURE_MESSAGE_MS);
                 }
                 return;
             }
@@ -1096,7 +2311,8 @@ class ZoteroNotesPlugin extends Plugin {
             const { data, response } = await this.zoteroPage(`${path}${separator}start=${start}&limit=${PAGE_SIZE}`);
             if (!Array.isArray(data)) throw new Error("Unexpected Zotero response.");
             rows.push(...data);
-            const total = Number(response.headers.get("Total-Results"));
+            const header = totalResultsHeader(response);
+            const total = header === null || header === "" ? NaN : Number(header);
             if (data.length < PAGE_SIZE || (Number.isFinite(total) && total > 0 && rows.length >= total)) break;
             start += PAGE_SIZE;
         }
@@ -1178,6 +2394,9 @@ class ZoteroNotesPlugin extends Plugin {
                 ? Math.max(nextLibrary.importedAt, this.library.importedAt || 0)
                 : this.library.importedAt;
             this.library = nextLibrary;
+            // 附件索引必须在换库之后作废：刷新期间打开的统计面板会按旧库写一次缓存，
+            // 只在开头清空的话，那份旧结果会一直留在 5 分钟 TTL 里。
+            this.attachmentIndex = null;
             this.bindings = nextBindings;
             if (changed) {
                 await this.withBindingsLock(async () => {
@@ -1196,11 +2415,12 @@ class ZoteroNotesPlugin extends Plugin {
             }
             this.render();
             this.flashStatus("success");
+            if (this.library?.items?.length) this.syncReadingProgressForLibrary();
             if (notify) showMessage(`${this.t("importSuccess")}: ${this.library.items.length}`);
         } catch (error) {
             if (error.name !== "AbortError") {
                 this.renderStatus(errorMessage(error), "error");
-                if (notify) showMessage(`${this.t("connectionFailed")} ${errorMessage(error)}`, 8000);
+                if (notify) this.notify(`${this.t("connectionFailed")} ${errorMessage(error)}`, FAILURE_MESSAGE_MS);
             }
         } finally {
             this.refreshing = false;
@@ -1213,6 +2433,7 @@ class ZoteroNotesPlugin extends Plugin {
             { id: "basic", label: "基础", fields: [
                 { key: "notebook", label: this.t("notebook"), type: "notebook", hint: this.t("notebookTip") },
                 { key: "rootName", label: this.t("rootName"), type: "text", hint: this.t("rootNameTip") },
+                { key: "attachmentImportDir", label: this.t("attachmentImportDir"), type: "text", hint: this.t("attachmentImportDirTip") },
                 { key: "authorLimit", label: this.t("authorLimit"), type: "number", min: 0, max: 99, hint: this.t("authorLimitTip") },
                 { key: "testConnection", label: this.t("testConnection"), type: "action" }
             ] },
@@ -1221,24 +2442,42 @@ class ZoteroNotesPlugin extends Plugin {
                 { key: "syncMode", label: this.t("syncMode"), type: "select", options: [["incremental", this.t("syncIncremental")], ["full", this.t("syncFull")]] },
                 { key: "librarySyncInterval", label: this.t("librarySyncInterval"), type: "number", min: 0, max: 1440 },
                 { key: "noteSyncInterval", label: this.t("noteSyncInterval"), type: "number", min: 0, max: 1440 },
-                { key: "workflowQueueEnabled", label: this.t("workflowQueueEnabled"), type: "checkbox", hint: this.t("workflowQueueEnabledTip") }
+                { key: "workflowQueueEnabled", label: this.t("workflowQueueEnabled"), type: "checkbox", hint: this.t("workflowQueueEnabledTip") },
+                { key: "readingSyncEnabled", label: this.t("readingSyncEnabled"), type: "checkbox", hint: this.t("readingSyncEnabledTip") },
+                { key: "readingStartPercent", label: this.t("readingStartPercent"), type: "number", min: 1, max: 100, hint: this.t("readingStartPercentTip") },
+                { key: "readingDonePercent", label: this.t("readingDonePercent"), type: "number", min: 1, max: 100, hint: this.t("readingDonePercentTip") }
             ] },
             { id: "writing", label: "写作", fields: [
                 { key: "citationStyle", label: "引用样式", type: "select", options: CITATION_STYLES },
                 { key: "citationForm", label: "正文引用形式", type: "select", options: [["numeric", "数字式 [1]"], ["author-date", "作者-年份 (Author, 2020)"], ["narrative", "叙述式 Author (2020)"]] },
+                { key: "citationLinkBehavior", label: this.t("citationLinkBehavior"), type: "select", options: [["card", this.t("citationLinkBehaviorCard")], ["ctrl", this.t("citationLinkBehaviorCtrl")], ["always", this.t("citationLinkBehaviorAlways")]], hint: this.t("citationLinkBehaviorTip") },
                 { key: "bibliographyHeading", label: "文末文献表标题", type: "select", options: [["auto", "自动（参考文献）"], ["none", "不生成标题"], ["参考文献", "参考文献"], ["References", "References"], ["Bibliography", "Bibliography"]], hint: "自动时使用当前界面语言的默认标题；也可以填写任意文字。" },
                 { key: "citeKeyFormat", label: "引用键格式", type: "text", hint: "留空表示沿用 Zotero 条目 key；可用 {author} {year} {title} 生成引用键，用于文献数据库与 BibTeX / LaTeX / Typst 导出。" },
                 { key: "defaultPaperTags", label: "论文文档默认标签", type: "text", hint: "多个标签用英文逗号分隔；保存后应用到全部论文文档，已有标签保留。" },
-                { key: "noteTemplate", label: "Note 初始模板", type: "textarea", hint: "只用于新建 Note；恢复或认领不会改写已有内容。" }
+                { key: "noteTemplate", label: "笔记页模板", type: "textarea", hint: "只用于新建笔记页；已有笔记页内容不会被改写。可用占位符：{{title}} {{authors}} {{year}} {{journal}} {{DOI}} {{abstract}} {{noteLink}} {{homeLink}} {{itemKey}}，标签循环 {{range tags}}- {{.}}{{end}}，条件 {{if 字段}}…{{else}}…{{end}}；未知占位符会安全留空。" },
+                { key: "homeTemplate", label: "论文首页模板", type: "textarea", rows: 10, hint: "首页打开时自动从 Zotero 刷新，只改写插件管理的首页区块，不影响笔记页。可用占位符：{{title}} {{authors}} {{year}} {{journal}} {{DOI}} {{abstract}} {{metadataTable}} {{tagList}} {{attachmentTable}} {{refreshButton}} {{editButton}} {{updatedAt}} {{noteLink}} {{itemKey}} {{readStatusText}} {{readProgressText}} {{readSummary}}；附件循环 {{range attachments}}…{{end}} 内可用 {{.title}} {{.filename}} {{.typeText}} {{.sizeText}} {{.pagesText}} {{.importedText}} {{.translatedText}} {{.importedPath}} {{.openLink}} {{.selectLink}} {{.siyuanLink}}；未知占位符会安全留空。" }
             ] },
             { id: "translation", label: "翻译", fields: [
-                { key: "pdf2zhPath", label: "pdf2zh 可执行文件", type: "text" },
+                { key: "translationBackend", label: "翻译后端", type: "select", options: [["cli", "命令行 pdf2zh（回退）"], ["server", "Zotero PDF2zh Server（本机 8890）"]], hint: "服务模式调用本机已运行的 Zotero PDF2zh Server；命令行模式保持原来的 pdf2zh 可执行文件调用。" },
+                { key: "translationServerUrl", label: "服务地址", type: "text", hint: "默认 http://127.0.0.1:8890；仅服务后端使用。" },
+                { key: "translationServerEngine", label: "翻译引擎", type: "text", hint: "默认 pdf2zh_next；可用 pdf2zh / pdf2zh_next / wenyi。" },
+                { key: "translationServerService", label: "翻译服务", type: "text", hint: "服务名，默认 minimax；配合下方模型与接口地址按请求传入，不改服务端配置。" },
+                { key: "translationServerModel", label: "模型", type: "text", hint: "默认 DeepSeek-Flash（MiniMax 开放平台提供的三方模型，Base URL 仍为 https://api.minimax.cn/v1）。" },
+                { key: "translationServerReasoningEffort", label: "推理强度", type: "select", options: [["", "不发送（默认）"], ["none", "none（关闭思考）"], ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"]], hint: "留空即不发送 reasoning_effort（默认，与 Zotero PDF2zh 官方插件一致）；只接受 none / low / medium / high / xhigh / max。" },
+                { key: "translationServerApiUrl", label: "接口地址", type: "text", hint: "OpenAI 兼容接口地址，默认 https://api.minimax.cn/v1。" },
+                { key: "translationServerSecretName", label: "翻译服务密钥名称", type: "text", hint: "只填思源密钥库里的变量名（默认 MINIMAX_API_KEY）；密钥值不会写进设置 JSON 或日志。" },
+                { key: "pdf2zhPath", label: "pdf2zh 可执行文件", type: "text", hint: "仅命令行后端使用。" },
                 { key: "translationSource", label: "翻译源语言", type: "text" },
-                { key: "translationTarget", label: "翻译目标语言", type: "text" },
+                { key: "translationTarget", label: "翻译目标语言", type: "text", hint: "默认 zh；服务后端会自动映射为 zh-CN。" },
                 { key: "translationConcurrency", label: "同时翻译篇数（1–8）", type: "number", min: 1, max: 8 },
                 { key: "translationDualConcurrency", label: "每篇请求并发数（1–128）", type: "number", min: 1, max: 128 },
-                { key: "translationSecretNames", label: "翻译密钥名称", type: "text", hint: "只保存变量名；密钥值从思源密钥库读取。" },
+                { key: "translationSecretNames", label: "翻译密钥名称", type: "text", hint: "命令行后端使用：只保存变量名；密钥值从思源密钥库读取。" },
                 { key: "openSecrets", label: "打开密钥和变量设置", type: "action" }
+            ] },
+            { id: "related", label: this.t("relatedTab"), fields: [
+                { key: "relatedMaxCandidates", label: this.t("relatedMaxCandidates"), type: "number", min: 1, max: 50, hint: this.t("relatedMaxCandidatesTip") },
+                { key: "relatedSimilarityThreshold", label: this.t("relatedSimilarityThreshold"), type: "number", min: 1, max: 20, hint: this.t("relatedSimilarityThresholdTip") },
+                { key: "relatedWriteBack", label: this.t("relatedWriteBack"), type: "checkbox", hint: this.t("relatedWriteBackTip") }
             ] },
             { id: "advanced", label: "高级", fields: [
                 { key: "bindingCheck", label: "检查失效绑定", type: "action", hint: "仅在点击后检查，不进行后台批量探测。" },
@@ -1293,16 +2532,18 @@ class ZoteroNotesPlugin extends Plugin {
     }
 
     createSettingsField(field) {
-        const wrapper = element("label", "siyuan-plugin-zotero-notes__settings-field");
+        const wrapper = element("label", field.type === "textarea"
+            ? "siyuan-plugin-zotero-notes__settings-field siyuan-plugin-zotero-notes__settings-field--wide"
+            : "siyuan-plugin-zotero-notes__settings-field");
         const text = element("span", "siyuan-plugin-zotero-notes__settings-label", field.label);
         wrapper.append(text);
         if (field.type === "action") {
             const button = element("button", "b3-button b3-button--outline", field.label);
             button.type = "button";
-            if (field.key === "testConnection") button.addEventListener("click", () => this.checkZoteroConnection().catch((error) => showMessage(errorMessage(error), 8000)));
+            if (field.key === "testConnection") button.addEventListener("click", () => this.checkZoteroConnection().catch((error) => this.notify(errorMessage(error), FAILURE_MESSAGE_MS)));
             if (field.key === "openSecrets") button.addEventListener("click", () => this.openSecretsVariables());
             if (field.key === "bindingCheck") button.addEventListener("click", () => this.openBindingIssueDialog());
-            if (field.key === "environmentCheck") button.addEventListener("click", () => this.openEnvironmentCheck().catch((error) => showMessage(errorMessage(error), 8000)));
+            if (field.key === "environmentCheck") button.addEventListener("click", () => this.openEnvironmentCheck().catch((error) => this.notify(errorMessage(error), FAILURE_MESSAGE_MS)));
             if (field.key === "replayOnboarding") button.addEventListener("click", () => this.openOnboarding());
             wrapper.append(button);
         } else {
@@ -1315,11 +2556,13 @@ class ZoteroNotesPlugin extends Plugin {
             } else if (field.type === "textarea") {
                 control = document.createElement("textarea");
                 control.className = "b3-text-field";
-                control.rows = 7;
+                control.rows = field.rows || 7;
             } else {
                 control = document.createElement("input");
-                control.className = "b3-text-field";
                 control.type = field.type === "checkbox" ? "checkbox" : field.type === "number" ? "number" : "text";
+                // 复选框用宿主原生开关样式；.b3-text-field 会被主题重置外观，勾选状态在界面上看不出来。
+                control.className = field.type === "checkbox" ? "b3-switch" : "b3-text-field";
+                if (field.type === "checkbox") control.setAttribute("aria-label", field.label);
                 if (field.min !== undefined) control.min = String(field.min);
                 if (field.max !== undefined) control.max = String(field.max);
             }
@@ -1337,8 +2580,21 @@ class ZoteroNotesPlugin extends Plugin {
             wrapper.append(control);
             this.settingControls[field.key] = control;
         }
-        if (field.hint) wrapper.append(element("small", "siyuan-plugin-zotero-notes__settings-hint", field.hint));
+        if (field.hint) {
+            const hint = element("small", "siyuan-plugin-zotero-notes__settings-hint");
+            this.appendHintWithPlaceholders(hint, field.hint);
+            wrapper.append(hint);
+        }
         return wrapper;
+    }
+
+    appendHintWithPlaceholders(container, text) {
+        const parts = String(text || "").split(/(\{\{[^{}]*\}\})/g).filter(Boolean);
+        for (const part of parts) {
+            const placeholder = /^\{\{[^{}]*\}\}$/.test(part);
+            container.append(element("span", placeholder ? "siyuan-plugin-zotero-notes__placeholder" : "", part));
+        }
+        return container;
     }
 
     selectSettingsTab(tabId) {
@@ -1451,6 +2707,983 @@ class ZoteroNotesPlugin extends Plugin {
         select.value = this.settings.notebook;
     }
 
+    // ---- 阅读统计（口径必须能在真实文库上核对；读记只写插件私有存储） ----
+
+    async recordActivity(type, at = Date.now()) {
+        if (!ACTIVITY_TYPES.includes(type)) return false;
+        this.activityLog = pruneActivityLog([...(this.activityLog || []), { type, at }], Date.now());
+        // 行为读记是尽力而为：写不进去也不能影响主流程。
+        try {
+            await this.saveData("activity-log.json", this.activityLog);
+        } catch (error) {
+            console.warn("Zotero activity log failed", errorMessage(error));
+        }
+        return true;
+    }
+
+    // 只取总数时用 limit=1 + Total-Results 响应头，避免把整页数据拉回来。
+    // known 表示响应头是否可信；缺响应头时 total 只能当「未知」处理，不能当成 0。
+    async zoteroTotal(path) {
+        const separator = path.includes("?") ? "&" : "?";
+        const { data, response } = await this.zoteroPage(`${path}${separator}start=0&limit=1`);
+        const header = totalResultsHeader(response);
+        const total = header === null || header === "" ? NaN : Number(header);
+        return { total, known: Number.isFinite(total), pageLength: Array.isArray(data) ? data.length : 0 };
+    }
+
+    async zoteroCount(path) {
+        const { total, known, pageLength } = await this.zoteroTotal(path);
+        return known ? total : pageLength;
+    }
+
+    // 首页拿到 Total-Results 后，其余分页并行取回；总数未知时退回串行，行为与 fetchAll 一致。
+    async fetchAllParallel(path, options = {}) {
+        const pageSize = options.pageSize || PAGE_SIZE;
+        const separator = path.includes("?") ? "&" : "?";
+        const first = await this.zoteroPage(`${path}${separator}start=0&limit=${pageSize}`);
+        if (!Array.isArray(first.data)) throw new Error("Unexpected Zotero response.");
+        const rows = [...first.data];
+        const header = totalResultsHeader(first.response);
+        const total = header === null || header === "" ? NaN : Number(header);
+        if (!Number.isFinite(total) || total <= rows.length) {
+            if (first.data.length < pageSize) return rows;
+            const rest = await this.fetchAll(path);
+            return [...rows, ...rest.slice(rows.length)];
+        }
+        const starts = [];
+        for (let start = pageSize; start < total; start += pageSize) starts.push(start);
+        const pages = await Promise.all(starts.map((start) => this.zoteroPage(`${path}${separator}start=${start}&limit=${pageSize}`)));
+        pages.forEach((page) => { if (Array.isArray(page.data)) rows.push(...page.data); });
+        return rows;
+    }
+
+    // 「含 PDF 附件的条目」要把附件扫一遍，结果按 TTL 缓存，避免每次打开统计面板都重拉。
+    async pdfAttachmentParents(options = {}) {
+        const ttl = options.ttl === undefined ? 5 * 60 * 1000 : options.ttl;
+        const cached = this.attachmentIndex;
+        if (!options.force && cached && Date.now() - cached.at < ttl) return cached.pdfParents;
+        // 优先用文库缓存离线算：实测拉全部附件要 17–19 秒，而缓存里本来就有这些附件。
+        // 但「缓存里有附件」不等于「缓存里的附件是全的」，所以先和 Zotero 的附件总数对一次账，
+        // 对不上（或响应头缺失、Zotero 不可达）就回落分页，宁可慢也不给一个静默偏小的数字。
+        const offline = pdfParentsFromItemObjects(this.library?.itemObjects);
+        if (offline && await this.attachmentCountMatches(options.verify)) {
+            this.attachmentIndex = { at: Date.now(), pdfParents: offline };
+            return offline;
+        }
+        const attachments = await this.fetchAllParallel(`${USER_PREFIX}/items?itemType=attachment`);
+        const pdfParents = new Set();
+        (Array.isArray(attachments) ? attachments : []).forEach((attachment) => {
+            const data = attachment.data || {};
+            if (isPdfAttachment(data) && data.parentItem) pdfParents.add(data.parentItem);
+        });
+        this.attachmentIndex = { at: Date.now(), pdfParents };
+        return pdfParents;
+    }
+
+    // 离线结果能不能采信：缓存里枚举到的附件条数必须等于 Zotero 报告的附件总数。
+    async attachmentCountMatches(verify) {
+        if (verify === false) return true;
+        const enumerated = attachmentCountFromItemObjects(this.library?.itemObjects);
+        if (enumerated === null) return false;
+        try {
+            const { total, known } = await this.zoteroTotal(`${USER_PREFIX}/items?itemType=attachment`);
+            return known && total === enumerated;
+        } catch {
+            return false;
+        }
+    }
+
+    async collectStatistics() {
+        const items = this.library.items || [];
+        const status = summarizeReadStatus(items, (key) => this.readStateFor(key).status);
+        const bindings = Object.values(this.bindings || {});
+        const boundPapers = bindings.filter((binding) => binding.parentDocId).length;
+        const rootName = cleanText(this.settings.rootName) || "Zotero";
+        const notebook = cleanText(this.settings.notebook);
+        const docs = notebook
+            ? await this.request("/api/query/sql", {
+                stmt: `SELECT hpath FROM blocks WHERE type = 'd' AND box = '${sqlQuote(notebook)}' AND hpath LIKE '/${sqlQuote(rootName)}/%'`
+            })
+            : [];
+        const paperDocs = (Array.isArray(docs) ? docs : []).filter((row) => String(row.hpath || "").split("/").filter(Boolean).length === 2).length;
+        const pdfParents = await this.pdfAttachmentParents();
+        const annotationCount = await this.zoteroCount(`${USER_PREFIX}/items?itemType=annotation`);
+        const citationRows = await this.request("/api/query/sql", {
+            stmt: "SELECT markdown FROM blocks WHERE markdown LIKE '%zotero://select/library/items/%'"
+        });
+        // 只统计指向文库条目的引用链接：标注区里的「选中」链接指向的是附件 key，不能算被引文献。
+        const itemKeys = new Set(items.map((item) => item.key));
+        const heat = Object.fromEntries(Object.entries(countCitationKeys((Array.isArray(citationRows) ? citationRows : []).map((row) => row.markdown)))
+            .filter(([key]) => itemKeys.has(key)));
+        const citations = Object.entries(heat)
+            .map(([key, count]) => ({ key, count, title: itemTitle(items.find((candidate) => candidate.key === key)) || key }))
+            .sort((a, b) => b.count - a.count || a.key.localeCompare(b.key))
+            .slice(0, 10);
+        const activity = summarizeActivity(this.activityLog || [], Date.now(), ACTIVITY_WINDOW_DAYS);
+        return {
+            generatedAt: Date.now(),
+            totals: {
+                items: items.length,
+                boundPapers,
+                paperDocs,
+                pdfItems: pdfParents.size,
+                annotations: annotationCount,
+                citedItems: Object.keys(heat).length,
+                citationLinks: Object.values(heat).reduce((sum, value) => sum + value, 0)
+            },
+            status,
+            activity,
+            citations
+        };
+    }
+
+    statisticsRows(stats) {
+        const totals = stats?.totals || {};
+        const status = stats?.status || {};
+        const counts = stats?.activity?.counts || {};
+        const rows = [
+            ["总量", this.t("statsLibraryItems"), totals.items || 0],
+            ["总量", this.t("statsBoundNotes"), totals.boundPapers || 0],
+            ["总量", this.t("statsPaperDocs"), totals.paperDocs || 0],
+            ["总量", this.t("statsPdfItems"), totals.pdfItems || 0],
+            ["总量", this.t("statsAnnotations"), totals.annotations || 0],
+            ["总量", this.t("statsCitedItems"), totals.citedItems || 0],
+            ["总量", this.t("statsCitationLinks"), totals.citationLinks || 0],
+            ["状态分布", this.t("readStatusUnread"), status.unread || 0],
+            ["状态分布", this.t("readStatusReading"), status.reading || 0],
+            ["状态分布", this.t("readStatusRead"), status.read || 0],
+            ["状态分布", this.t("readStatusShelved"), status.shelved || 0],
+            ["状态分布", this.t("readStatusUnset"), status.unset || 0]
+        ];
+        const windowLabel = `${this.t("statsRecentActivity")}（${stats?.activity?.windowDays || ACTIVITY_WINDOW_DAYS}）`;
+        ACTIVITY_TYPES.forEach((type) => rows.push([windowLabel, this.t(ACTIVITY_LABEL_KEYS[type]), counts[type] || 0]));
+        (stats?.citations || []).forEach((entry) => rows.push(["引用热度", `${entry.title} (${entry.key})`, entry.count]));
+        return rows;
+    }
+
+    statisticsHTML(stats) {
+        const totals = stats?.totals || {};
+        const status = stats?.status || {};
+        const counts = stats?.activity?.counts || {};
+        const windowDays = stats?.activity?.windowDays || ACTIVITY_WINDOW_DAYS;
+        const bar = (label, value, max) => {
+            const width = max > 0 ? Math.round((value / max) * 100) : 0;
+            return `<div class="siyuan-plugin-zotero-notes__stats-row">
+                <span class="siyuan-plugin-zotero-notes__stats-label">${escapeHTML(label)}</span>
+                <span class="siyuan-plugin-zotero-notes__stats-bar"><span class="siyuan-plugin-zotero-notes__stats-bar-fill" style="width:${width}%"></span></span>
+                <span class="siyuan-plugin-zotero-notes__stats-value">${value}</span>
+            </div>`;
+        };
+        const fact = (label, value) => `<div class="siyuan-plugin-zotero-notes__stats-fact"><span>${escapeHTML(label)}</span><b>${value}</b></div>`;
+        const statusMax = Math.max(status.total || 0, 1);
+        const activityMax = Math.max(...ACTIVITY_TYPES.map((type) => counts[type] || 0), 1);
+        const citationMax = Math.max(...(stats?.citations || []).map((entry) => entry.count), 1);
+        const citations = (stats?.citations || []).length
+            ? stats.citations.map((entry) => bar(`${entry.title} (${entry.key})`, entry.count, citationMax)).join("")
+            : `<div class="siyuan-plugin-zotero-notes__stats-empty">${escapeHTML(this.t("statsNoCitations"))}</div>`;
+        return `<div class="siyuan-plugin-zotero-notes__stats-section">
+                <h4>${escapeHTML(this.t("statsTotals"))}</h4>
+                <div class="siyuan-plugin-zotero-notes__stats-facts">
+                    ${fact(this.t("statsLibraryItems"), totals.items || 0)}
+                    ${fact(this.t("statsBoundNotes"), totals.boundPapers || 0)}
+                    ${fact(this.t("statsPaperDocs"), totals.paperDocs || 0)}
+                    ${fact(this.t("statsPdfItems"), totals.pdfItems || 0)}
+                    ${fact(this.t("statsAnnotations"), totals.annotations || 0)}
+                    ${fact(this.t("statsCitedItems"), totals.citedItems || 0)}
+                    ${fact(this.t("statsCitationLinks"), totals.citationLinks || 0)}
+                </div>
+            </div>
+            <div class="siyuan-plugin-zotero-notes__stats-section">
+                <h4>${escapeHTML(this.t("statsStatusDistribution"))}</h4>
+                ${bar(this.t("readStatusUnread"), status.unread || 0, statusMax)}
+                ${bar(this.t("readStatusReading"), status.reading || 0, statusMax)}
+                ${bar(this.t("readStatusRead"), status.read || 0, statusMax)}
+                ${bar(this.t("readStatusShelved"), status.shelved || 0, statusMax)}
+                ${bar(this.t("readStatusUnset"), status.unset || 0, statusMax)}
+            </div>
+            <div class="siyuan-plugin-zotero-notes__stats-section">
+                <h4>${escapeHTML(`${this.t("statsRecentActivity")}（${windowDays}）`)}</h4>
+                ${ACTIVITY_TYPES.map((type) => bar(this.t(ACTIVITY_LABEL_KEYS[type]), counts[type] || 0, activityMax)).join("")}
+                <div class="siyuan-plugin-zotero-notes__stats-note">${escapeHTML(this.t("statsActivityNote"))}</div>
+            </div>
+            <div class="siyuan-plugin-zotero-notes__stats-section">
+                <h4>${escapeHTML(this.t("statsCitationHeat"))}</h4>
+                ${citations}
+            </div>
+            <div class="siyuan-plugin-zotero-notes__stats-section">
+                <h4>${escapeHTML(this.t("statsCrossCheck"))}</h4>
+                <div class="siyuan-plugin-zotero-notes__stats-note">${escapeHTML(this.t("statsCrossCheckTip"))}</div>
+                <div class="siyuan-plugin-zotero-notes__stats-note" data-stats-export-path></div>
+            </div>`;
+    }
+
+    async exportStatisticsCsv(stats) {
+        const csv = `\uFEFF${buildStatisticsCsv(this.statisticsRows(stats))}`;
+        const path = statisticsExportPath(Date.now());
+        const name = path.split("/").pop();
+        const body = new FormData();
+        body.append("path", path);
+        body.append("isDir", "false");
+        body.append("modTime", String(Math.floor(Date.now() / 1000)));
+        body.append("file", new Blob([csv], { type: "text/csv;charset=utf-8" }), name);
+        const response = await fetch("/api/file/putFile", { method: "POST", body, signal: this.abortController.signal });
+        const result = await response.json();
+        if (!response.ok || result.code !== 0) throw new Error(result.msg || "Unable to export statistics.");
+        return { path, rows: this.statisticsRows(stats).length };
+    }
+
+    openStatisticsDialog() {
+        const dialog = new Dialog({
+            title: this.t("readingStatistics"),
+            content: `<div class="b3-dialog__content siyuan-plugin-zotero-notes__stats">
+                    <div class="siyuan-plugin-zotero-notes__stats-body" data-stats-body>${escapeHTML(this.t("loading"))}</div>
+                </div>
+                <div class="b3-dialog__action">
+                    <button class="b3-button b3-button--cancel"></button>
+                    <div class="fn__space"></div>
+                    <button class="b3-button b3-button--outline" data-stats-export disabled></button>
+                </div>`,
+            width: "720px",
+            height: "560px"
+        });
+        this.prepareDialog(dialog);
+        const body = dialog.element.querySelector("[data-stats-body]");
+        const cancel = dialog.element.querySelector(".b3-button--cancel");
+        const exportButton = dialog.element.querySelector("[data-stats-export]");
+        if (cancel) {
+            cancel.textContent = this.t("cancel");
+            cancel.addEventListener("click", () => dialog.destroy());
+        }
+        if (exportButton) exportButton.textContent = this.t("statsExportCsv");
+        this.enqueue(async () => {
+            const stats = await this.collectStatistics();
+            if (body) body.innerHTML = this.statisticsHTML(stats);
+            if (exportButton) {
+                exportButton.disabled = false;
+                exportButton.addEventListener("click", () => {
+                    this.enqueue(async () => {
+                        const result = await this.exportStatisticsCsv(stats);
+                        const note = dialog.element.querySelector("[data-stats-export-path]");
+                        if (note) note.textContent = `${this.t("statsExported")}：${result.path}`;
+                        showMessage(`${this.t("statsExported")}：${result.path}`, 8000);
+                        return result;
+                    }).catch((error) => this.reportFailure(error));
+                });
+            }
+            return stats;
+        }).catch((error) => {
+            if (body) body.textContent = `${this.t("operationFailed")}：${errorMessage(error)}`;
+            this.reportFailure(error);
+        });
+        return dialog;
+    }
+
+    // ---- 文献网络与相关文献 ----
+
+    manualRelationKeys(itemKey) {
+        return (this.relatedManual || {})[this.bindingKey(itemKey)] || [];
+    }
+
+    async saveManualRelations(map) {
+        this.relatedManual = normalizeManualRelations(map);
+        await this.saveData("related-manual.json", this.relatedManual);
+        return this.relatedManual;
+    }
+
+    async addManualRelation(itemKey, targetKey) {
+        if (!itemKey || !targetKey || itemKey === targetKey) return { status: "aborted" };
+        const key = this.bindingKey(itemKey);
+        const next = { ...(this.relatedManual || {}) };
+        next[key] = [...new Set([...(next[key] || []), targetKey])];
+        await this.saveManualRelations(next);
+        return { status: "saved", itemKey, targetKey };
+    }
+
+    async removeManualRelation(itemKey, targetKey) {
+        const key = this.bindingKey(itemKey);
+        const reverseKey = this.bindingKey(targetKey);
+        const next = { ...(this.relatedManual || {}) };
+        next[key] = (next[key] || []).filter((candidate) => candidate !== targetKey);
+        if (!next[key].length) delete next[key];
+        next[reverseKey] = (next[reverseKey] || []).filter((candidate) => candidate !== itemKey);
+        if (!next[reverseKey].length) delete next[reverseKey];
+        await this.saveManualRelations(next);
+        return { status: "removed", itemKey, targetKey };
+    }
+
+    // 引用关系：同一篇文档里与本条目一起被引用的其他文献，按共现文档数计分。
+    async citationCooccurrence(itemKey) {
+        const rows = await this.request("/api/query/sql", {
+            stmt: "SELECT root_id, markdown FROM blocks WHERE markdown LIKE '%zotero://select/library/items/%'"
+        });
+        const byDoc = new Map();
+        (Array.isArray(rows) ? rows : []).forEach((row) => {
+            const keys = Object.keys(countCitationKeys([row.markdown]));
+            if (!keys.length) return;
+            const doc = row.root_id || "";
+            if (!byDoc.has(doc)) byDoc.set(doc, new Set());
+            keys.forEach((key) => byDoc.get(doc).add(key));
+        });
+        const counts = new Map();
+        byDoc.forEach((keys) => {
+            if (!keys.has(itemKey)) return;
+            keys.forEach((key) => {
+                if (key !== itemKey) counts.set(key, (counts.get(key) || 0) + 1);
+            });
+        });
+        return counts;
+    }
+
+    async relatedCandidates(item, options = {}) {
+        if (!item?.key) return [];
+        const items = this.library.items || [];
+        const known = new Set(items.map((candidate) => candidate.key));
+        const cooccurrence = await this.citationCooccurrence(item.key);
+        const groups = [
+            { candidates: relationKeysFromUris(item.data?.relations?.["dc:relation"]).map((key) => ({ key, types: ["zotero-related"], score: 100 })) },
+            { candidates: this.manualRelationKeys(item.key).map((key) => ({ key, types: ["manual"], score: 100 })) },
+            { candidates: [...cooccurrence.entries()].map(([key, count]) => ({ key, types: ["citation"], score: count })) },
+            { candidates: buildSimilarityCandidates(item, items, this.settings.relatedSimilarityThreshold) }
+        ];
+        const merged = mergeRelationCandidates(groups)
+            .filter((candidate) => known.has(candidate.key))
+            .map((candidate) => ({ ...candidate, item: items.find((row) => row.key === candidate.key) }));
+        return sortAndLimitCandidates(merged, options.limit ?? this.settings.relatedMaxCandidates);
+    }
+
+    relatedLine(candidate) {
+        const item = candidate.item;
+        const types = (candidate.types || []).map((type) => this.t(RELATION_LABEL_KEYS[type])).join("、");
+        const details = [];
+        if (candidate.shared?.authors?.length) details.push(`${this.t("relationAuthors")}：${candidate.shared.authors.join("、")}`);
+        if (candidate.shared?.tags?.length) details.push(`${this.t("relationTags")}：${candidate.shared.tags.join("、")}`);
+        if (candidate.shared?.collections?.length) details.push(`${this.t("relationCollections")}：${candidate.shared.collections.length}`);
+        return `- [${itemTitle(item)}](zotero://select/library/items/${item.key}) — ${types}${details.length ? `（${details.join("；")}）` : ""}`;
+    }
+
+    // 受管区：只改带 custom-zotero-related 属性的那一块，用户手写内容不动。
+    async ensureRelatedSection(docId, item) {
+        if (!docId || !item?.key) return { status: "aborted" };
+        const candidates = await this.relatedCandidates(item);
+        const lines = candidates.length ? candidates.map((candidate) => this.relatedLine(candidate)) : [`- ${this.t("relatedEmpty")}`];
+        const markdown = `{{{row\n## ${this.t("relatedTitle")}\n\n${lines.join("\n")}\n}}}`;
+        const rows = await this.request("/api/query/sql", {
+            stmt: `SELECT a.block_id FROM attributes a JOIN blocks b ON a.block_id = b.id WHERE a.name = '${ATTR_RELATED}' AND b.root_id = '${sqlQuote(docId)}' LIMIT 1`
+        });
+        let blockId = rows?.[0]?.block_id;
+        if (blockId) {
+            await this.request("/api/block/updateBlock", { dataType: "markdown", data: markdown, id: blockId });
+        } else {
+            const inserted = await this.request("/api/block/appendBlock", { dataType: "markdown", data: markdown, parentID: docId });
+            blockId = inserted?.flatMap((result) => result.doOperations || []).find((operation) => operation.action === "insert")?.id;
+        }
+        if (!blockId) throw new Error("Unable to locate related section");
+        await this.request("/api/attr/setBlockAttrs", { id: blockId, attrs: { [ATTR_RELATED]: "true" } });
+        return { status: "written", blockId, count: candidates.length };
+    }
+
+    async refreshRelated(item) {
+        const binding = this.bindings?.[this.bindingKey(item?.key)];
+        if (!binding?.parentDocId) return { status: "aborted" };
+        const results = [await this.ensureRelatedSection(binding.parentDocId, item)];
+        if (binding.noteDocId) results.push(await this.ensureRelatedSection(binding.noteDocId, item));
+        const outcome = { status: "refreshed", results };
+        if (this.settings.relatedWriteBack) outcome.writeBack = await this.writeBackRelatedItems([item]);
+        return outcome;
+    }
+
+    // 互链：带内容哈希的「关联」块；块被手改过就报告冲突，不覆盖。
+    async upsertRelationLink(docId, targetItem) {
+        if (!docId || !targetItem?.key) return { status: "aborted" };
+        const targetBinding = this.bindings?.[this.bindingKey(targetItem.key)];
+        if (!targetBinding?.parentDocId) return { status: "unbound", target: targetItem.key };
+        const markdown = `- ${this.t("relationLink")}：[${itemTitle(targetItem)}](siyuan://blocks/${targetBinding.parentDocId})`;
+        const rows = await this.request("/api/query/sql", {
+            stmt: `SELECT a.block_id, a.value FROM attributes a JOIN blocks b ON a.block_id = b.id WHERE a.name = '${ATTR_RELATED_LINK}' AND b.root_id = '${sqlQuote(docId)}'`
+        });
+        const parse = (value) => {
+            try { return JSON.parse(value || "{}"); } catch { return {}; }
+        };
+        const existing = (Array.isArray(rows) ? rows : []).map((row) => ({ id: row.block_id, meta: parse(row.value) })).find((row) => row.meta?.target === targetItem.key);
+        let blockId = existing?.id || "";
+        let status = "created";
+        if (blockId) {
+            const current = await this.request("/api/block/getBlockKramdown", { id: blockId });
+            if (existing.meta?.hash && existing.meta.hash !== stableHash(String(current?.kramdown || ""))) {
+                return { status: "conflict", blockId, target: targetItem.key };
+            }
+            await this.request("/api/block/updateBlock", { dataType: "markdown", data: markdown, id: blockId });
+            status = "updated";
+        } else {
+            const inserted = await this.request("/api/block/appendBlock", { dataType: "markdown", data: markdown, parentID: docId });
+            blockId = inserted?.flatMap((result) => result.doOperations || []).find((operation) => operation.action === "insert")?.id;
+        }
+        if (!blockId) throw new Error("Unable to locate relation link");
+        const written = await this.request("/api/block/getBlockKramdown", { id: blockId });
+        await this.request("/api/attr/setBlockAttrs", {
+            id: blockId,
+            attrs: { [ATTR_RELATED_LINK]: JSON.stringify({ target: targetItem.key, hash: stableHash(String(written?.kramdown || "")) }) }
+        });
+        return { status, blockId, target: targetItem.key };
+    }
+
+    async linkDocuments(item, targetItem) {
+        if (!item?.key || !targetItem?.key || item.key === targetItem.key) return { status: "aborted" };
+        await this.addManualRelation(item.key, targetItem.key);
+        const binding = this.bindings?.[this.bindingKey(item.key)];
+        const targetBinding = this.bindings?.[this.bindingKey(targetItem.key)];
+        const results = [];
+        if (binding?.parentDocId) results.push(await this.upsertRelationLink(binding.parentDocId, targetItem));
+        if (targetBinding?.parentDocId) results.push(await this.upsertRelationLink(targetBinding.parentDocId, item));
+        const conflict = results.some((result) => result.status === "conflict");
+        const outcome = { status: conflict ? "conflict" : "linked", results };
+        if (this.settings.relatedWriteBack) outcome.writeBack = await this.writeBackRelatedItems([item, targetItem]);
+        return outcome;
+    }
+
+    // 回写 Zotero 的 related 属于可选能力，默认关闭；开启时必须带版本前提，冲突明确报告。
+    async writeBackRelated(item) {
+        if (!this.settings.relatedWriteBack) return { status: "disabled" };
+        const manual = this.manualRelationKeys(item?.key);
+        if (!manual.length) return { status: "skipped" };
+        const current = await this.zoteroRequest(`${USER_PREFIX}/items/${item.key}`);
+        const version = current.data?.data?.version ?? current.data?.version;
+        const libraryID = current.data?.library?.id;
+        if (!libraryID) return { status: "failed", reason: "no-library-id" };
+        const existing = relationKeysFromUris(current.data?.data?.relations?.["dc:relation"]);
+        const merged = [...new Set([...existing, ...manual])];
+        const uris = merged.map((key) => `http://zotero.org/users/${libraryID}/items/${key}`);
+        try {
+            await this.withWriteKey((apiKey) => this.zoteroRequest(`${USER_PREFIX}/items/${item.key}`, {
+                method: "PATCH",
+                apiKey,
+                serverID: this.library.serverID,
+                headers: { "If-Unmodified-Since-Version": String(version) },
+                body: { relations: { "dc:relation": uris } }
+            }));
+            return { status: "written", keys: merged };
+        } catch (error) {
+            if (error.status === 412) return { status: "conflict", keys: merged };
+            throw error;
+        }
+    }
+
+    // 可选回写：一个条目失败不影响另一个，也不让已保存的本地关联回滚。
+    async writeBackRelatedItems(items) {
+        const outcomes = [];
+        for (const subject of items || []) {
+            if (!subject?.key) continue;
+            try {
+                outcomes.push({ itemKey: subject.key, ...(await this.writeBackRelated(subject)) });
+            } catch (error) {
+                outcomes.push({ itemKey: subject.key, status: "failed", reason: errorMessage(error) });
+            }
+        }
+        return outcomes;
+    }
+
+    openRelatedDialog(item) {
+        if (!item?.key) return null;
+        const dialog = new Dialog({
+            title: this.t("relatedTitle"),
+            content: `<div class="b3-dialog__content">
+                    <div data-related-list></div>
+                    <div class="fn__flex" style="gap:8px;margin-top:10px">
+                        <input class="b3-text-field fn__flex-1" data-related-search placeholder="${escapeHTML(this.t("search"))}">
+                    </div>
+                    <div data-related-results></div>
+                </div>
+                <div class="b3-dialog__action">
+                    <button class="b3-button b3-button--cancel"></button>
+                    <div class="fn__space"></div>
+                    <button class="b3-button b3-button--outline" data-related-refresh></button>
+                </div>`,
+            width: "680px",
+            height: "560px"
+        });
+        this.prepareDialog(dialog);
+        const list = dialog.element.querySelector("[data-related-list]");
+        const search = dialog.element.querySelector("[data-related-search]");
+        const results = dialog.element.querySelector("[data-related-results]");
+        const cancel = dialog.element.querySelector(".b3-button--cancel");
+        const refresh = dialog.element.querySelector("[data-related-refresh]");
+        if (cancel) {
+            cancel.textContent = this.t("cancel");
+            cancel.addEventListener("click", () => dialog.destroy());
+        }
+        if (refresh) refresh.textContent = this.t("relatedRefresh");
+        const relatedOutcomeMessage = (result) => {
+            if (result?.status === "conflict") return this.t("relatedConflict");
+            const writeBack = Array.isArray(result?.writeBack) ? result.writeBack : [];
+            if (writeBack.some((entry) => entry.status === "conflict")) return this.t("relatedWriteBackConflict");
+            if (writeBack.some((entry) => entry.status === "failed")) return this.t("relatedWriteBackFailed");
+            return this.t("relatedSaved");
+        };
+        const renderCandidates = (candidates) => {
+            if (!list) return;
+            if (typeof list.replaceChildren === "function") list.replaceChildren();
+            else list.innerHTML = "";
+            if (!candidates.length) {
+                list.append(element("div", "siyuan-plugin-zotero-notes__stats-empty", this.t("relatedEmpty")));
+                return;
+            }
+            candidates.forEach((candidate) => {
+                const row = element("div", "siyuan-plugin-zotero-notes__stats-row");
+                const label = element("span", "siyuan-plugin-zotero-notes__stats-label", itemTitle(candidate.item));
+                label.title = itemTitle(candidate.item);
+                const types = element("span", "siyuan-plugin-zotero-notes__relation-types", (candidate.types || []).map((type) => this.t(RELATION_LABEL_KEYS[type])).join("、"));
+                row.append(label, types);
+                if ((candidate.types || []).includes("manual")) {
+                    const remove = element("button", "b3-button b3-button--text siyuan-plugin-zotero-notes__relation-remove", this.t("relatedRemove"));
+                    remove.type = "button";
+                    remove.addEventListener("click", () => {
+                        this.enqueue(async () => {
+                            await this.removeManualRelation(item.key, candidate.key);
+                            const targetItem = (this.library?.items || []).find((entry) => entry?.key === candidate.key) || null;
+                            if (typeof this.refreshRelated === "function") {
+                                await this.refreshRelated(item);
+                                if (targetItem) await this.refreshRelated(targetItem);
+                            }
+                            await reloadCandidates();
+                            showMessage(this.t("relatedRemoved"), 4000);
+                            return { status: "removed", itemKey: item.key, targetKey: candidate.key };
+                        }).catch((error) => this.reportFailure(error));
+                    });
+                    row.append(remove);
+                }
+                list.append(row);
+            });
+        };
+        const renderResults = (query) => {
+            if (!results) return;
+            results.replaceChildren();
+            const normalized = cleanText(query).toLocaleLowerCase();
+            const matches = (this.library.items || [])
+                .filter((candidate) => candidate.key !== item.key)
+                .filter((candidate) => !normalized || `${itemTitle(candidate)} ${itemAuthors(candidate)} ${candidate.key}`.toLocaleLowerCase().includes(normalized))
+                .slice(0, 20);
+            matches.forEach((candidate) => {
+                const row = element("div", "siyuan-plugin-zotero-notes__stats-row");
+                const button = element("button", "b3-button b3-button--outline", this.t("relatedAdd"));
+                button.type = "button";
+                button.addEventListener("click", () => {
+                    this.enqueue(async () => {
+                        const result = await this.linkDocuments(item, candidate);
+                        showMessage(relatedOutcomeMessage(result), 5000);
+                        await reloadCandidates();
+                        return result;
+                    }).catch((error) => this.reportFailure(error));
+                });
+                row.append(element("span", "siyuan-plugin-zotero-notes__stats-label", itemTitle(candidate)), button);
+                results.append(row);
+            });
+        };
+        const reloadCandidates = async () => {
+            const candidates = await this.relatedCandidates(item);
+            renderCandidates(candidates);
+            return candidates;
+        };
+        search?.addEventListener("input", () => renderResults(search.value));
+        refresh?.addEventListener("click", () => {
+            this.enqueue(async () => {
+                const result = await this.refreshRelated(item);
+                await reloadCandidates();
+                showMessage(relatedOutcomeMessage(result), 4000);
+            }).catch((error) => this.reportFailure(error));
+        });
+        this.enqueue(reloadCandidates).catch((error) => this.reportFailure(error));
+        renderResults("");
+        return dialog;
+    }
+
+    // ---- 阅读状态与进度（插件侧维护；论文页文档属性为准，私有存储只做缓存） ----
+
+    readStateFor(itemKey, serverID) {
+        const cached = (this.readingState || {})[this.bindingKey(itemKey, serverID)];
+        return {
+            status: normalizeReadStatus(cached?.status),
+            progress: normalizeReadProgress(cached?.progress),
+            updatedAt: Number(cached?.updatedAt) || 0
+        };
+    }
+
+    readStatusLabel(state) {
+        const status = normalizeReadStatus(state?.status);
+        return status ? this.t(READ_STATUS_LABEL_KEYS[status]) : this.t("readStatusUnset");
+    }
+
+    matchesReadFilter(item) {
+        const filter = this.readFilter || "all";
+        if (filter === "all") return true;
+        const status = this.readStateFor(item.key).status;
+        if (filter === "unset") return !status;
+        return status === filter;
+    }
+
+    async setReadingState(itemKey, patch = {}, options = {}) {
+        const key = this.bindingKey(itemKey, options.serverID);
+        const current = this.readStateFor(itemKey, options.serverID);
+        const hasStatus = Object.prototype.hasOwnProperty.call(patch, "status");
+        const hasProgress = Object.prototype.hasOwnProperty.call(patch, "progress");
+        const status = hasStatus ? normalizeReadStatus(patch.status) : current.status;
+        let progress = hasProgress ? normalizeReadProgress(patch.progress) : current.progress;
+        // 状态联动只在没显式给进度时生效：设为「已读」补 100，「未读」补 0，显式进度优先。
+        if (!hasProgress && hasStatus) {
+            if (status === "read") progress = 100;
+            else if (status === "unread") progress = 0;
+        }
+        const next = { status, progress, updatedAt: Date.now() };
+        this.readingState = { ...(this.readingState || {}), [key]: next };
+        await this.saveData("reading-state.json", this.readingState);
+        const docId = options.docId || this.bindings?.[key]?.parentDocId || "";
+        let attrsWritten = false;
+        if (docId) {
+            await this.request("/api/attr/setBlockAttrs", { id: docId, attrs: readStateAttrs(next) });
+            attrsWritten = true;
+        }
+        return { status: "saved", key, state: next, attrsWritten, docId };
+    }
+
+    async setReadingStateBatch(itemKeys, patch = {}, options = {}) {
+        const results = [];
+        for (const itemKey of itemKeys) {
+            if (!itemKey) continue;
+            results.push(await this.setReadingState(itemKey, patch, options));
+        }
+        return results;
+    }
+
+    async refreshReadingState(itemKey, options = {}) {
+        const key = this.bindingKey(itemKey, options.serverID);
+        const docId = options.docId || this.bindings?.[key]?.parentDocId || "";
+        if (!docId) return this.readStateFor(itemKey, options.serverID);
+        const attrs = await this.request("/api/attr/getBlockAttrs", { id: docId });
+        const fromAttrs = readStateFromAttrs(attrs);
+        const current = this.readingState || {};
+        // 文档属性上没有任何阅读状态时，缓存里也不该留一条空记录：
+        // 只是打开对话框回读一次就往私有存储写一条「未设置」，是无意义写入。
+        if (!fromAttrs.status && fromAttrs.progress === null) {
+            if (!(key in current)) return this.readStateFor(itemKey, options.serverID);
+            const { [key]: removed, ...rest } = current;
+            this.readingState = rest;
+            await this.saveData("reading-state.json", this.readingState);
+            return this.readStateFor(itemKey, options.serverID);
+        }
+        const next = { ...fromAttrs, updatedAt: Date.now() };
+        this.readingState = { ...current, [key]: next };
+        await this.saveData("reading-state.json", this.readingState);
+        return next;
+    }
+
+    // 先缓存、后建论文页的条目：建页时把缓存里的状态补写进文档属性。
+    // 属性为准，所以文档上已经有状态时一律不覆盖。
+    async migrateReadingStateToDoc(binding) {
+        const key = this.bindingKey(binding?.itemKey, binding?.serverID);
+        const cached = (this.readingState || {})[key];
+        if (!cached || !binding?.parentDocId) return { status: "skipped" };
+        const attrs = await this.request("/api/attr/getBlockAttrs", { id: binding.parentDocId });
+        const fromAttrs = readStateFromAttrs(attrs);
+        if (fromAttrs.status || fromAttrs.progress !== null) return { status: "attrs-win" };
+        await this.request("/api/attr/setBlockAttrs", {
+            id: binding.parentDocId,
+            attrs: readStateAttrs({ status: cached.status, progress: cached.progress })
+        });
+        return { status: "migrated" };
+    }
+
+    // 预留：后续可由「打开笔记」「导入标注」「回传 Note」等行为自动推进进度。
+    // 本轮刻意不自动改状态，只保留入口与返回约定，避免用户没预期地被改写。
+    autoAdvanceReadingProgress(itemKey, delta = 0) {
+        return { status: "skipped", reason: "manual-only", itemKey, delta };
+    }
+
+    progressAttachmentCandidates(item, pageIndexMap) {
+        const attachments = Array.isArray(item?.attachments) ? item.attachments : [];
+        return attachments
+            .filter((attachment) => {
+                const data = attachment?.data || {};
+                const key = cleanText(attachment?.key || data.key);
+                if (!key || !pageIndexMap?.has?.(key)) return false;
+                const contentType = cleanText(data.contentType).toLocaleLowerCase();
+                const filename = cleanText(data.filename || data.title);
+                // 只认 PDF：EPUB 的 lastPageIndex 是 CFI 字符串，快照的进度是滚动比例，都不能按页数换算。
+                return contentType === "application/pdf" || /\.pdf$/i.test(filename);
+            })
+            .map((attachment) => ({
+                key: cleanText(attachment?.key || attachment?.data?.key),
+                lastRead: Number(attachment?.data?.lastRead) || 0
+            }))
+            .sort((left, right) => right.lastRead - left.lastRead);
+    }
+
+    async lastPageIndexSettings(options = {}) {
+        if (typeof this.zoteroRequest !== "function") return null;
+        const now = Date.now();
+        const cache = this.lastPageIndexCache;
+        if (!options.force && cache && now - cache.at < READING_PROGRESS_SETTINGS_TTL) return cache.map;
+        try {
+            const result = await this.zoteroRequest(`${USER_PREFIX}/settings`);
+            const map = parseLastPageIndexSettings(result?.data);
+            this.lastPageIndexCache = { at: now, map };
+            return map;
+        } catch (error) {
+            if (error?.name === "AbortError") return null;
+            return null;
+        }
+    }
+
+    async attachmentTotalPages(attachmentKey) {
+        const key = cleanText(attachmentKey);
+        if (!key) return 0;
+        this.totalPagesCache ||= new Map();
+        const now = Date.now();
+        const cached = this.totalPagesCache.get(key);
+        if (cached) {
+            if (cached.pages > 0) return cached.pages;
+            if (now - cached.at < READING_PROGRESS_TOTAL_MISS_TTL) return 0;
+        }
+        let pages = 0;
+        try {
+            const result = await this.zoteroRequest(`${USER_PREFIX}/items/${key}/fulltext`);
+            let payload = result?.data;
+            if (typeof payload === "string") {
+                try { payload = JSON.parse(payload); } catch { payload = null; }
+            }
+            if (payload && typeof payload === "object" && payload.data && typeof payload.data === "object" && payload.totalPages === undefined) {
+                payload = payload.data;
+            }
+            const total = Number(payload?.totalPages);
+            if (Number.isFinite(total) && total > 0) pages = Math.floor(total);
+        } catch (error) {
+            if (error?.name === "AbortError") return 0;
+            pages = 0;
+        }
+        if (this.totalPagesCache.size > 500) this.totalPagesCache.clear();
+        this.totalPagesCache.set(key, { pages, at: now });
+        return pages;
+    }
+
+    // 从 Zotero 读取最近阅读页码并更新状态/进度。任何一步缺少可靠数据都保持原值，不报错、不弹提示。
+    async syncReadingProgress(itemKey, options = {}) {
+        if (this.settings?.readingSyncEnabled === false) return { status: "disabled" };
+        const key = cleanText(itemKey);
+        if (!key || typeof this.zoteroRequest !== "function") return { status: "unavailable" };
+        const now = Date.now();
+        this.readingSyncAt ||= new Map();
+        if (!options.force && now - (this.readingSyncAt.get(key) || 0) < READING_PROGRESS_ITEM_TTL) return { status: "throttled" };
+        this.readingSyncInflight ||= new Map();
+        if (this.readingSyncInflight.has(key)) return this.readingSyncInflight.get(key);
+        this.readingSyncAt.set(key, now);
+        const run = (async () => {
+            try {
+                let item = options.item && options.item.key === key ? options.item : null;
+                if (!item) item = (this.library?.items || []).find((candidate) => candidate?.key === key) || null;
+                if (!item) return { status: "unavailable" };
+                const pageIndexes = options.pageIndexes || await this.lastPageIndexSettings();
+                if (!pageIndexes || !pageIndexes.size) return { status: "unavailable" };
+                const candidates = this.progressAttachmentCandidates(item, pageIndexes);
+                let progress = null;
+                let attachmentKey = "";
+                let lastPageIndex = null;
+                let totalPages = 0;
+                for (const candidate of candidates) {
+                    const pages = await this.attachmentTotalPages(candidate.key);
+                    if (!pages) continue;
+                    const value = computeReadingProgress(pageIndexes.get(candidate.key), pages);
+                    if (value === null) continue;
+                    progress = value;
+                    attachmentKey = candidate.key;
+                    lastPageIndex = pageIndexes.get(candidate.key);
+                    totalPages = pages;
+                    break;
+                }
+                if (progress === null) return { status: "unavailable" };
+                const status = deriveReadStatusFromProgress(progress, this.settings);
+                const current = this.readStateFor(key, options.serverID);
+                if (current.status === status && current.progress === progress) {
+                    return { status: "unchanged", state: { ...current, status, progress }, progress, attachmentKey, lastPageIndex, totalPages };
+                }
+                const saved = await this.setReadingState(key, { status, progress }, { serverID: options.serverID });
+                if (!options.deferRender && this.treeElement && typeof this.renderTree === "function") this.renderTree();
+                // 进度变化后同步重写受管首页区：阅读状态/进度两行和「更新于」时间戳一起刷新。
+                if (!options.skipHomepageRefresh) {
+                    try {
+                        await this.refreshHomepageForProgress(key, options.serverID || this.library?.serverID);
+                    } catch (error) {
+                        if (error?.name === "AbortError") throw error;
+                    }
+                }
+                return { status: "updated", state: saved.state, progress, attachmentKey, lastPageIndex, totalPages };
+            } catch (error) {
+                if (error?.name === "AbortError") return { status: "unavailable" };
+                return { status: "unavailable" };
+            } finally {
+                this.readingSyncInflight?.delete(key);
+            }
+        })();
+        this.readingSyncInflight.set(key, run);
+        return run;
+    }
+
+    async refreshHomepageForProgress(itemKey, serverID, options = {}) {
+        const key = cleanText(itemKey);
+        const binding = this.bindings?.[this.bindingKey(key, serverID)];
+        if (!binding?.parentDocId || typeof this.homepageMarkdown !== "function" || typeof this.writeHomepage !== "function") return { status: "skipped" };
+        const item = (this.library?.items || []).find((candidate) => candidate?.key === key)
+            || { key, data: this.library?.itemObjects?.[key]?.data || {} };
+        try {
+            const markdown = await this.homepageMarkdown(item, binding.noteDocId);
+            const result = await this.writeHomepage(item, binding, markdown);
+            this.homepageRefreshedAt ||= new Map();
+            this.homepageRefreshedAt.set(binding.parentDocId, Date.now());
+            return { status: "refreshed", ...result };
+        } catch (error) {
+            if (error?.name === "AbortError") throw error;
+            return { status: "failed", error: errorMessage(error) };
+        }
+    }
+
+    async syncReadingProgressForLibrary(options = {}) {
+        if (this.settings?.readingSyncEnabled === false) return { status: "disabled", updated: 0 };
+        if (typeof this.zoteroRequest !== "function") return { status: "unavailable", updated: 0 };
+        const withAttachments = (this.library?.items || []).filter((item) => Array.isArray(item?.attachments) && item.attachments.length);
+        if (!withAttachments.length) return { status: "unchanged", updated: 0 };
+        const now = Date.now();
+        if (!options.force && now - (this.readingSyncLibraryAt || 0) < READING_PROGRESS_LIBRARY_TTL) return { status: "throttled", updated: 0 };
+        this.readingSyncLibraryAt = now;
+        const pageIndexes = await this.lastPageIndexSettings();
+        if (!pageIndexes || !pageIndexes.size) return { status: "unavailable", updated: 0 };
+        const candidates = withAttachments.filter((item) => this.progressAttachmentCandidates(item, pageIndexes).length);
+        let updated = 0;
+        for (const item of candidates) {
+            if (this.abortController?.signal?.aborted) break;
+            const result = await this.syncReadingProgress(item.key, { pageIndexes, deferRender: true });
+            if (result?.status === "updated") updated += 1;
+        }
+        if (updated && this.treeElement && typeof this.renderTree === "function") this.renderTree();
+        return { status: updated ? "updated" : "unchanged", updated };
+    }
+
+    selectItem(itemKey) {
+        if (!itemKey) {
+            this.selectedItems = new Set();
+            return "";
+        }
+        // 单选：当前条目只有一个，新选中的条目直接替换旧条目。
+        this.selectedItems = new Set([itemKey]);
+        return itemKey;
+    }
+
+    toggleItemSelection(itemKey, selected) {
+        if (selected === false || !itemKey) {
+            this.clearItemSelection();
+            return false;
+        }
+        this.selectItem(itemKey);
+        return true;
+    }
+
+    clearItemSelection() {
+        this.selectedItems = new Set();
+    }
+
+    selectedItemKeys() {
+        return [...(this.selectedItems || [])].slice(0, 1);
+    }
+
+    selectedItem() {
+        const key = this.selectedItemKeys()[0] || "";
+        if (!key) return null;
+        return (this.library?.items || []).find((item) => item?.key === key) || null;
+    }
+
+    openReadingStateDialog(targets = [], options = {}) {
+        const itemKeys = (Array.isArray(targets) ? targets : [targets]).filter(Boolean);
+        if (!itemKeys.length) return null;
+        let closed = false;
+        const first = this.readStateFor(itemKeys[0]);
+        const dialog = new Dialog({
+            title: this.t("readStatus"),
+            content: `<div class="b3-dialog__content siyuan-plugin-zotero-notes__read-dialog">
+                <div class="fn__flex-column">
+                    <label class="fn__flex b3-label">
+                        <span class="fn__flex-1">${this.t("readStatus")}</span>
+                        <select class="b3-select" data-read-status>
+                            <option value="">${this.t("readStatusUnset")}</option>
+                            ${READ_STATUSES.map((status) => `<option value="${status}">${this.t(READ_STATUS_LABEL_KEYS[status])}</option>`).join("")}
+                        </select>
+                    </label>
+                    <label class="fn__flex b3-label">
+                        <span class="fn__flex-1">${this.t("readProgress")}</span>
+                        <input class="b3-text-field" type="range" min="0" max="100" step="1" data-read-progress>
+                        <span class="fn__space"></span>
+                        <input class="b3-text-field" type="number" min="0" max="100" step="1" data-read-progress-number>
+                    </label>
+                    <div class="b3-label fn__flex" data-read-targets></div>
+                </div>
+            </div>
+            <div class="b3-dialog__action">
+                <button class="b3-button b3-button--cancel"></button>
+                <div class="fn__space"></div>
+                <button class="b3-button b3-button--text" data-read-save></button>
+            </div>`,
+            width: "460px",
+            destroyCallback: () => { closed = true; }
+        });
+        this.prepareDialog(dialog);
+        const statusSelect = dialog.element.querySelector("[data-read-status]");
+        const range = dialog.element.querySelector("[data-read-progress]");
+        const number = dialog.element.querySelector("[data-read-progress-number]");
+        const targetsLabel = dialog.element.querySelector("[data-read-targets]");
+        const cancel = dialog.element.querySelector(".b3-button--cancel");
+        const save = dialog.element.querySelector("[data-read-save]");
+        const initialProgress = first.progress === null ? 0 : first.progress;
+        if (statusSelect) statusSelect.value = first.status || "";
+        if (range) range.value = String(initialProgress);
+        if (number) number.value = String(initialProgress);
+        if (targetsLabel) targetsLabel.textContent = itemKeys.length > 1 ? `${this.t("selectedCount")}：${itemKeys.length}` : this.t("readProgressHint");
+        const syncProgress = (value) => {
+            const normalized = normalizeReadProgress(value);
+            const next = normalized === null ? 0 : normalized;
+            if (range && range.value !== String(next)) range.value = String(next);
+            if (number && number.value !== String(next)) number.value = String(next);
+        };
+        range?.addEventListener("input", () => syncProgress(range.value));
+        number?.addEventListener("change", () => syncProgress(number.value));
+        // 属性才是准绳：单条设置时按文档属性回读一次，避免缓存与属性不一致。
+        if (itemKeys.length === 1) {
+            this.refreshReadingState(itemKeys[0]).then((state) => {
+                if (closed) return;
+                if (statusSelect) statusSelect.value = state.status || "";
+                syncProgress(state.progress === null ? 0 : state.progress);
+            }).catch(() => {});
+        }
+        if (cancel) {
+            cancel.textContent = this.t("cancel");
+            cancel.addEventListener("click", () => dialog.destroy());
+        }
+        if (save) {
+            save.textContent = this.t("save");
+            save.addEventListener("click", () => {
+                const patch = { status: statusSelect?.value || "", progress: normalizeReadProgress(number?.value) ?? 0 };
+                dialog.destroy();
+                this.enqueue(async () => {
+                    const results = await this.setReadingStateBatch(itemKeys, patch);
+                    const pending = results.filter((result) => !result.attrsWritten).length;
+                    showMessage(pending
+                        ? `${this.t("readStateSaved")}（${pending} ${this.t("readStatePendingDoc")}）`
+                        : `${this.t("readStateSaved")}：${results.length}`, 4000);
+                    this.render();
+                    if (typeof options.onSaved === "function") {
+                        try { await options.onSaved(results); } catch {}
+                    }
+                    return results;
+                }).catch((error) => this.reportFailure(error));
+            });
+        }
+        return dialog;
+    }
+
     buildDock() {
         this.dockElement.replaceChildren();
         this.dockElement.classList.add("siyuan-plugin-zotero-notes__dock");
@@ -1465,17 +3698,92 @@ class ZoteroNotesPlugin extends Plugin {
             this.searchQuery = this.searchInput.value;
             this.renderTree();
         });
-        const refresh = element("button", "b3-button b3-button--outline siyuan-plugin-zotero-notes__icon", "↻");
-        refresh.title = this.t("refresh");
-        refresh.setAttribute("aria-label", this.t("refresh"));
-        refresh.addEventListener("click", () => this.refreshLibrary(true));
-        this.refreshButton = refresh;
-        toolbar.append(this.searchInput, refresh);
+        this.readFilterSelect = document.createElement("select");
+        this.readFilterSelect.className = "b3-select siyuan-plugin-zotero-notes__read-filter";
+        this.readFilterSelect.setAttribute("aria-label", this.t("readFilter"));
+        [["all", "readFilterAll"], ...READ_STATUSES.map((status) => [status, READ_STATUS_LABEL_KEYS[status]]), ["unset", "readStatusUnset"]]
+            .forEach(([value, key]) => {
+                const option = document.createElement("option");
+                option.value = value;
+                option.textContent = this.t(key);
+                this.readFilterSelect.append(option);
+            });
+        this.readFilterSelect.value = this.readFilter || "all";
+        this.readFilterSelect.addEventListener("change", () => {
+            this.readFilter = this.readFilterSelect.value;
+            this.renderTree();
+        });
+        toolbar.append(this.searchInput, this.readFilterSelect);
         this.statusElement = element("div", "siyuan-plugin-zotero-notes__status");
         this.statusElement.setAttribute("role", "status");
         this.treeElement = element("div", "siyuan-plugin-zotero-notes__tree");
-        root.append(toolbar, this.statusElement, this.treeElement);
+        const actions = element("div", "siyuan-plugin-zotero-notes__dock-actions");
+        actions.setAttribute("role", "toolbar");
+        actions.setAttribute("aria-label", this.t("moreItemActions"));
+        this.openHomeButton = this.dockActionButton({
+            icon: "#zoteroNotesIconNote",
+            label: this.t("openHome"),
+            title: this.t("openHome"),
+            onClick: () => this.openSelectedTarget("home")
+        });
+        this.openNoteButton = this.dockActionButton({
+            icon: "#zoteroNotesIconNote",
+            label: this.t("openNote"),
+            title: this.t("openNote"),
+            onClick: () => this.openSelectedTarget("note")
+        });
+        this.moreButton = this.dockActionButton({
+            icon: "#zoteroNotesIconZotero",
+            label: this.t("more"),
+            title: this.t("moreItemActions"),
+            onClick: (event) => this.openSelectedOverflow(event)
+        });
+        this.moreButton.classList.add("siyuan-plugin-zotero-notes__action--overflow");
+        actions.append(this.openHomeButton, this.openNoteButton, this.moreButton);
+        root.append(toolbar, this.statusElement, this.treeElement, actions);
         this.dockElement.append(root);
+        this.syncDockActions();
+    }
+
+    dockActionButton({ icon, label, title, onClick }) {
+        const button = element("button", "b3-button b3-button--outline siyuan-plugin-zotero-notes__dock-action");
+        button.title = title;
+        button.setAttribute("aria-label", title);
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        svg.setAttribute("class", "siyuan-plugin-zotero-notes__action-icon");
+        const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+        use.setAttribute("href", icon);
+        use.setAttribute("xlink:href", icon);
+        svg.append(use);
+        button.append(svg, element("span", "siyuan-plugin-zotero-notes__action-label", label));
+        button.addEventListener("click", onClick);
+        return button;
+    }
+
+    openSelectedTarget(target) {
+        const item = this.selectedItem();
+        if (!item) return null;
+        return this.enqueue(() => this.trackItemAction(item.key, () => this.createOrOpen(item, { openTarget: target })));
+    }
+
+    openSelectedOverflow(event) {
+        const item = this.selectedItem();
+        if (!item) return;
+        const binding = this.bindings[this.bindingKey(item.key)];
+        this.openItemOverflow(event, this.dockActionModel(item, binding));
+    }
+
+    syncDockActions() {
+        const hasSelection = !!this.selectedItem();
+        for (const button of [this.openHomeButton, this.openNoteButton, this.moreButton]) {
+            if (button) button.disabled = !hasSelection;
+        }
+    }
+
+    selectItemAndRender(itemKey) {
+        this.selectItem(itemKey);
+        if (this.treeElement) this.renderTree();
+        else this.syncDockActions();
     }
 
     renderStatus(message, state = "idle") {
@@ -1540,16 +3848,19 @@ class ZoteroNotesPlugin extends Plugin {
         list.setAttribute("role", "tree");
         const rootRow = element("li");
         const header = element("div", "siyuan-plugin-zotero-notes__collection");
+        const content = element("ul");
+        const query = this.searchQuery.trim().toLocaleLowerCase();
+        const filtering = Boolean(query) || (this.readFilter && this.readFilter !== "all");
+        const visible = this.library.items.filter((item) => this.matchesReadFilter(item) && (!query || this.matches(item, query)));
+        const rootCount = filtering ? visible.length : this.library.items.length;
         header.append(
             element("span", "siyuan-plugin-zotero-notes__toggle", "▾"),
             element("span", "siyuan-plugin-zotero-notes__folder", this.t("library")),
-            element("span", "siyuan-plugin-zotero-notes__count", this.library.items.length)
+            element("span", "siyuan-plugin-zotero-notes__count", rootCount)
         );
         rootRow.append(header);
-        const content = element("ul");
-        const query = this.searchQuery.trim().toLocaleLowerCase();
-        if (query) {
-            this.library.items.filter((item) => this.matches(item, query)).forEach((item) => content.append(this.renderItem(item)));
+        if (filtering) {
+            visible.forEach((item) => content.append(this.renderItem(item)));
         } else {
             const collections = this.library.collections || [];
             const roots = collections.filter((collection) => !collection.data?.parentCollection);
@@ -1562,7 +3873,15 @@ class ZoteroNotesPlugin extends Plugin {
         list.append(rootRow);
         this.treeElement.append(list);
         if (!this.library.items.length) this.treeElement.append(element("div", "siyuan-plugin-zotero-notes__empty", this.t("empty")));
-        if (query && !content.children.length) this.treeElement.append(element("div", "siyuan-plugin-zotero-notes__empty", "0"));
+        if (filtering && !content.children.length) this.treeElement.append(element("div", "siyuan-plugin-zotero-notes__empty", "0"));
+        if (this.statusElement) {
+            const cacheSuffix = this.library.importedAt && !this.library.serverID ? ` · ${this.t("cached")}` : "";
+            const countText = filtering
+                ? `${visible.length} / ${this.library.items.length} ${this.t("ready")}${cacheSuffix}`
+                : `${this.library.items.length} ${this.t("ready")}${cacheSuffix}`;
+            this.renderStatus(countText, "ready");
+        }
+        this.syncDockActions();
     }
 
     matches(item, query) {
@@ -1593,7 +3912,8 @@ class ZoteroNotesPlugin extends Plugin {
         );
         children.sort((a, b) => cleanText(a.data?.name).localeCompare(cleanText(b.data?.name), undefined, { sensitivity: "base" }));
         children.forEach((child) => content.append(this.renderCollection(child, allCollections)));
-        items.forEach((item) => content.append(this.renderItem(item)));
+        // 折叠的分类只保留标题行与计数，不创建条目行与按钮（否则整库的行都会进 DOM）。
+        if (this.expanded.has(key)) items.forEach((item) => content.append(this.renderItem(item)));
         row.append(header, content);
         return row;
     }
@@ -1611,7 +3931,8 @@ class ZoteroNotesPlugin extends Plugin {
         });
         const content = element("ul");
         content.hidden = !this.expanded.has(key);
-        items.forEach((item) => content.append(this.renderItem(item)));
+        // 未展开的「未分类」同样不创建条目行。
+        if (this.expanded.has(key)) items.forEach((item) => content.append(this.renderItem(item)));
         header.append(toggle, element("span", "siyuan-plugin-zotero-notes__folder", name), element("span", "siyuan-plugin-zotero-notes__count", items.length));
         row.append(header, content);
         return row;
@@ -1627,22 +3948,42 @@ class ZoteroNotesPlugin extends Plugin {
 
     dockActionModel(item, binding) {
         const recovering = this.recoveryRequired?.has(item.key);
+        const openHome = {
+            id: "openHome",
+            target: "home",
+            icon: "#zoteroNotesIconNote",
+            label: this.t("openHome"),
+            title: this.t("openHome"),
+            onClick: () => this.enqueue(() => this.trackItemAction(item.key, () => this.createOrOpen(item, { openTarget: "home" })))
+        };
         const primary = {
             id: recovering ? "recover" : binding ? "open" : "create",
+            target: "note",
             icon: "#zoteroNotesIconNote",
-            label: recovering ? "恢复 Note" : binding ? this.t("openNote") : this.t("newNote"),
-            title: recovering ? "恢复缺失的 Note" : binding ? this.t("openNote") : this.t("newNote"),
-            onClick: () => this.enqueue(() => this.trackItemAction(item.key, () => this.createOrOpen(item)))
+            label: this.t("openNote"),
+            title: this.t("openNote"),
+            onClick: () => this.enqueue(() => this.trackItemAction(item.key, () => this.createOrOpen(item, { openTarget: "note" })))
         };
         return {
             primary,
+            note: primary,
+            home: openHome,
+            more: { label: this.t("more"), title: this.t("moreItemActions") },
             secondary: [
-                { icon: "#zoteroNotesIconRefresh", label: this.t("refreshMetadata"), disabled: !binding, onClick: () => this.enqueue(() => this.trackItemAction(item.key, () => this.refreshMetadata(item))) },
-                { icon: "#zoteroNotesIconUpload", label: this.t("syncNote"), disabled: !binding?.noteDocId, onClick: () => this.runDetached(() => this.trackItemAction(item.key, () => this.previewNoteSync(item))) },
-                { icon: "#zoteroNotesIconNote", label: this.t("importAnnotations"), disabled: !binding?.noteDocId, onClick: () => this.enqueue(() => this.trackItemAction(item.key, () => this.importAnnotations(item))) },
-                { icon: "#zoteroNotesIconRefresh", label: "翻译 / Translate", disabled: !binding?.noteDocId, onClick: () => this.openTranslationDialog(item) },
-                { icon: "#zoteroNotesIconNote", label: this.t("moveToLibrary"), disabled: !binding?.parentDocId, onClick: () => this.openMoveLibraryDialog(item) },
-                { icon: "#zoteroNotesIconZotero", label: this.t("openZotero"), disabled: false, onClick: () => window.open(`zotero://select/library/items/${item.key}`) }
+                { icon: "iconFiles", label: this.t("resourcePage"), disabled: false, onClick: () => this.runDetached(() => this.openResourcePage()) },
+                { icon: "iconRefresh", label: this.t("refreshMetadata"), disabled: !binding, onClick: () => this.enqueue(() => this.trackItemAction(item.key, () => this.refreshMetadata(item))) },
+                { icon: "iconUpload", label: this.t("syncNote"), disabled: !binding?.noteDocId, onClick: () => this.runDetached(() => this.trackItemAction(item.key, () => this.previewNoteSync(item))) },
+                { icon: "iconNote", label: this.t("importAnnotations"), disabled: !binding?.noteDocId, onClick: () => this.enqueue(() => this.trackItemAction(item.key, () => this.importAnnotations(item))) },
+                { icon: "iconDownload", label: this.t("importAttachments"), disabled: false, onClick: () => this.enqueue(() => this.trackItemAction(item.key, () => this.importItemAttachments(item))) },
+                { icon: "zoteroNotesIconPdf", label: this.t("openPdf"), disabled: false, onClick: () => this.runDetached(() => this.trackItemAction(item.key, () => this.openItemPdf(item))) },
+                { icon: "zoteroNotesIconAnnotation", label: this.t("jumpToAnnotation"), disabled: false, onClick: () => this.runDetached(() => this.trackItemAction(item.key, () => this.openAnnotationPicker(item))) },
+                { icon: "iconLanguage", label: this.t("translatePdf"), disabled: !binding?.noteDocId, onClick: () => this.openTranslationDialog(item) },
+                { icon: "iconFolder", label: this.t("moveToLibrary"), disabled: !binding?.parentDocId, onClick: () => this.openMoveLibraryDialog(item) },
+                { icon: "iconBookmark", label: this.t("setReadState"), disabled: false, onClick: () => this.openReadingStateDialog([item.key]) },
+                { icon: "iconEdit", label: this.t("editItem"), disabled: false, onClick: () => this.runDetached(() => this.openItemEditDialog(item)) },
+                { icon: "iconLink", label: this.t("relatedOpen"), disabled: false, onClick: () => this.openRelatedDialog(item) },
+                { icon: "iconZotero", label: this.t("openZotero"), disabled: false, onClick: () => window.open(`zotero://select/library/items/${item.key}`) },
+                { icon: "iconTrash", label: this.t("deleteItem"), disabled: false, onClick: () => this.runDetached(() => this.openDeleteItemDialog(item)) }
             ]
         };
     }
@@ -1651,60 +3992,84 @@ class ZoteroNotesPlugin extends Plugin {
         this.openMenuAt(() => {
             const menu = new Menu("zotero-notes-item-menu");
             for (const action of model.secondary) {
-                menu.addItem({ icon: "iconPlugin", label: action.label, disabled: action.disabled, click: action.onClick });
+                menu.addItem({ icon: resolveMenuIcon(action.icon), label: action.label, disabled: action.disabled, click: action.onClick });
             }
             return menu;
         }, event);
     }
 
     renderItem(item) {
-        const binding = this.bindings[this.bindingKey(item.key)];
         const row = element("li", "siyuan-plugin-zotero-notes__item");
         row.setAttribute("role", "treeitem");
         row.dataset.itemKey = item.key;
+        const selected = this.selectedItemKeys()[0] === item.key;
+        row.dataset.selected = String(selected);
+        row.setAttribute("aria-selected", String(selected));
+        row.tabIndex = 0;
         const text = element("div", "siyuan-plugin-zotero-notes__item-text");
-        const title = element("button", "siyuan-plugin-zotero-notes__title", itemTitle(item));
+        const title = element("div", "siyuan-plugin-zotero-notes__title", itemTitle(item));
         title.title = itemTitle(item);
-        title.addEventListener("click", () => this.enqueue(() => this.createOrOpen(item)));
         const authors = this.formatAuthors(authorList(item), this.settings.authorLimit, this.t("etAl"));
         const meta = [authors, itemYear(item)].filter(Boolean).join(" · ");
         text.append(title, element("div", "siyuan-plugin-zotero-notes__meta", meta || item.key));
-        const tools = element("div", "siyuan-plugin-zotero-notes__item-tools");
-        const model = this.dockActionModel(item, binding);
-        tools.append(this.itemButton(model.primary));
-        const more = this.itemButton({
-            icon: "#zoteroNotesIconZotero",
-            label: "更多",
-            title: "更多文献操作",
-            onClick: (event) => this.openItemOverflow(event, model)
+        const state = this.readStateFor(item.key);
+        const read = element("div", "siyuan-plugin-zotero-notes__read");
+        const badge = element("span", "siyuan-plugin-zotero-notes__read-badge", this.readStatusLabel(state));
+        badge.dataset.status = state.status || "unset";
+        const progress = element("div", "siyuan-plugin-zotero-notes__read-progress");
+        const bar = element("div", "siyuan-plugin-zotero-notes__read-progress-bar");
+        const percent = state.progress === null ? 0 : state.progress;
+        bar.style.width = `${percent}%`;
+        progress.append(bar);
+        progress.dataset.state = state.progress === null ? "unset" : "set";
+        progress.title = `${this.t("readProgress")}：${percent}%`;
+        read.append(badge, progress, element("span", "siyuan-plugin-zotero-notes__read-percent", state.progress === null ? "—" : `${percent}%`));
+        text.append(read);
+        row.append(text);
+        row.addEventListener("click", () => this.selectItemAndRender(item.key));
+        row.addEventListener("keydown", (event) => {
+            if (event?.key !== "Enter" && event?.key !== " ") return;
+            event.preventDefault();
+            this.selectItemAndRender(item.key);
         });
-        more.classList.add("siyuan-plugin-zotero-notes__action--overflow");
-        tools.append(more);
-        row.append(text, tools);
         return row;
     }
 
-    itemButton({ icon, label, title, onClick, disabled }) {
-        const button = element("button", "b3-button b3-button--outline siyuan-plugin-zotero-notes__action");
-        button.title = title;
-        button.setAttribute("aria-label", title);
-        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-        svg.setAttribute("class", "siyuan-plugin-zotero-notes__action-icon");
-        const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
-        use.setAttribute("href", icon);
-        use.setAttribute("xlink:href", icon);
-        svg.append(use);
-        button.append(svg, element("span", "siyuan-plugin-zotero-notes__action-label", label));
-        if (disabled) button.disabled = true;
-        button.addEventListener("click", onClick);
-        return button;
+    // 只收起插件自己弹出的提示；宿主或其它插件的提示不受影响。
+    dismissToast() {
+        if (!this.toastIds || !this.toastIds.size) return 0;
+        let hidden = 0;
+        for (const id of [...this.toastIds]) {
+            try {
+                hideMessage(id);
+                hidden += 1;
+            } catch {}
+        }
+        this.toastIds.clear();
+        return hidden;
+    }
+
+    notify(message, timeout = 3000) {
+        this.dismissToast();
+        let id = "";
+        try {
+            id = showMessage(message, timeout);
+        } catch {
+            id = "";
+        }
+        if (id) {
+            this.toastIds ||= new Set();
+            this.toastIds.add(id);
+        }
+        return id;
     }
 
     reportFailure(error) {
-        if (error?.name !== "AbortError") showMessage(`${this.t("operationFailed")}: ${errorMessage(error)}`, 8000);
+        if (error?.name !== "AbortError") this.notify(`${this.t("operationFailed")}: ${errorMessage(error)}`, FAILURE_MESSAGE_MS);
     }
 
     enqueue(operation) {
+        this.dismissToast();
         const previous = this.operationQueue || Promise.resolve();
         this.operationQueue = previous.then(operation).catch((error) => this.reportFailure(error));
         return this.operationQueue;
@@ -1712,6 +4077,7 @@ class ZoteroNotesPlugin extends Plugin {
 
     // 与 enqueue 共用同一条队列，但把错误交还给调用方，由调用方决定如何提示。
     enqueueStrict(operation) {
+        this.dismissToast();
         const previous = this.operationQueue || Promise.resolve();
         const next = previous.then(operation);
         this.operationQueue = next.catch(() => {});
@@ -1720,6 +4086,7 @@ class ZoteroNotesPlugin extends Plugin {
 
     // 会一直等待用户确认的操作（如回传预览）不能占用操作队列，否则对话框打开期间其它操作全部卡住。
     runDetached(operation) {
+        this.dismissToast();
         return Promise.resolve().then(operation).catch((error) => this.reportFailure(error));
     }
 
@@ -1861,11 +4228,7 @@ class ZoteroNotesPlugin extends Plugin {
                     data: this.initialNoteMarkdown(item, next.noteDocId),
                     id: next.noteDocId
                 });
-                await this.request("/api/block/updateBlock", {
-                    dataType: "markdown",
-                    data: await this.metadataMarkdown(item, next.noteDocId),
-                    id: next.parentDocId
-                });
+                await this.writeHomepage(item, next, await this.homepageMarkdown(item, next.noteDocId));
                 next.path = parentPath;
             } else if (action === "rebind-paper") {
                 this.assertRecoveryClaim(item, inspection.parentDocId, inspection.parentAttrs, "paper");
@@ -1956,7 +4319,22 @@ class ZoteroNotesPlugin extends Plugin {
         if (existing?.parentDocId) {
             const inspection = await this.inspectBindingDocuments(existing, item);
             if (inspection.boundParentExists && inspection.boundNoteExists) {
-                if (shouldOpenTab) await openTab({ app: this.app, doc: { id: existing.parentDocId } });
+                if (shouldOpenTab) {
+                    const openNote = options.openTarget === "note";
+                    if (openNote) {
+                        try {
+                            await this.syncReadingProgress(item.key, { item, serverID: existing.serverID });
+                        } catch {}
+                        await openTab({ app: this.app, doc: { id: existing.noteDocId } });
+                    } else {
+                        try {
+                            await this.refreshHomepage(item, { fresh: true, notify: false });
+                        } catch (error) {
+                            if (error?.name === "AbortError") throw error;
+                        }
+                        await openTab({ app: this.app, doc: { id: existing.parentDocId } });
+                    }
+                }
                 return { parentDocId: existing.parentDocId, noteDocId: existing.noteDocId, path: existing.path || inspection.parentPath };
             }
             this.recoveryRequired?.add(item.key);
@@ -1992,6 +4370,7 @@ class ZoteroNotesPlugin extends Plugin {
                 markdown: ""
             });
             await this.saveBinding(binding);
+            await this.migrateReadingStateToDoc(binding);
         } else {
             path = await this.request("/api/filetree/getHPathByID", { id: binding.parentDocId });
         }
@@ -2015,15 +4394,18 @@ class ZoteroNotesPlugin extends Plugin {
                 });
             }
         }
-        await this.request("/api/block/updateBlock", {
-            dataType: "markdown",
-            data: await this.metadataMarkdown(item, binding.noteDocId),
-            id: binding.parentDocId
-        });
+        try {
+            await this.syncReadingProgress(item.key, { item, serverID: binding.serverID });
+        } catch {}
+        await this.writeHomepage(item, binding, await this.homepageMarkdown(item, binding.noteDocId));
         await this.applyDefaultPaperTags(binding.parentDocId);
         await this.saveBinding(binding);
         showMessage(this.t("noteCreated"));
-        if (shouldOpenTab) await openTab({ app: this.app, doc: { id: binding.noteDocId } });
+        await this.recordActivity("note-created");
+        if (shouldOpenTab) {
+            const targetDocId = options.openTarget === "home" ? binding.parentDocId : binding.noteDocId;
+            await openTab({ app: this.app, doc: { id: targetDocId } });
+        }
         return { parentDocId: binding.parentDocId, noteDocId: binding.noteDocId, path };
     }
 
@@ -2051,6 +4433,7 @@ class ZoteroNotesPlugin extends Plugin {
 
     templateItemContext(item, noteDocId) {
         const data = item?.data || {};
+        const binding = this.bindings?.[this.bindingKey(item?.key || "")];
         return {
             title: itemTitle(item),
             authors: itemAuthors(item),
@@ -2060,23 +4443,40 @@ class ZoteroNotesPlugin extends Plugin {
             abstract: data.abstractNote || "",
             tags: (data.tags || []).map((tag) => tag.tag).filter(Boolean),
             noteLink: `[Note](siyuan://blocks/${noteDocId})`,
-            itemKey: item?.key || ""
+            homeLink: binding?.parentDocId ? `[论文首页](siyuan://blocks/${binding.parentDocId})` : "",
+            itemKey: item?.key || "",
+            itemType: data.itemType || "",
+            url: data.url || "",
+            volume: data.volume || "",
+            issue: data.issue || "",
+            pages: data.pages || "",
+            publisher: data.publisher || "",
+            language: data.language || ""
         };
     }
 
     templateFieldValue(context, path) {
         if (path === ".") return context.current;
+        if (path.startsWith(".")) {
+            const key = path.slice(1);
+            if (!key) return context.current;
+            if (context.current && typeof context.current === "object" && Object.hasOwn(context.current, key)) return context.current[key];
+            return undefined;
+        }
         if (!Object.hasOwn(context.root, path)) return undefined;
         return context.root[path];
     }
 
     templateEscape(value) {
         if (value === undefined || value === null) return "";
+        if (typeof value === "object") return "";
         return markdownText(value);
     }
 
-    renderSafeTemplate(template, item, noteDocId) {
-        const root = this.templateItemContext(item, noteDocId);
+    renderSafeTemplate(template, item, noteDocId, extraContext = {}) {
+        const root = { ...this.templateItemContext(item, noteDocId), ...(extraContext || {}) };
+        const rawFields = new Set(["noteLink", "homeLink", "refreshButton", "editButton", "metadataTable", "attachmentTable", "tagList", "syncSummary"]);
+        const rawRangeFields = new Set(["openLink", "selectLink", "siyuanLink", "importedLink"]);
         const renderNodes = (source, context) => {
             let output = "";
             let position = 0;
@@ -2089,15 +4489,28 @@ class ZoteroNotesPlugin extends Plugin {
                 output += source.slice(position, start);
                 const finish = source.indexOf("}}", start + 2);
                 if (finish < 0) {
-                    output += source.slice(start);
+                    // 未闭合的占位符直接丢弃，不把 "{{" 留在页面里，也不抛错。
                     break;
+                }
+                const nextOpen = source.indexOf("{{", start + 2);
+                if (nextOpen >= 0 && nextOpen < finish) {
+                    // 这个 "{{" 没有在下一个 "{{" 之前闭合：丢弃它并继续解析后面的标签，
+                    // 不能让残缺占位符把后续的 {{range}} / {{if}} 吞掉。
+                    position = nextOpen;
+                    continue;
                 }
                 const expression = source.slice(start + 2, finish).trim();
                 position = finish + 2;
                 if (expression.startsWith("if ") || expression.startsWith("range ")) {
                     const kind = expression.startsWith("if ") ? "if" : "range";
                     const path = expression.slice(kind.length).trim();
-                    const block = this.templateBlock(source, position, kind);
+                    let block;
+                    try {
+                        block = this.templateBlock(source, position, kind);
+                    } catch {
+                        // 缺少 {{end}} 等残缺块：跳过开标签，继续安全渲染后面的内容。
+                        continue;
+                    }
                     const value = this.templateFieldValue(context, path);
                     if (kind === "if") {
                         const truthy = Array.isArray(value) ? value.length > 0 : Boolean(value);
@@ -2109,9 +4522,12 @@ class ZoteroNotesPlugin extends Plugin {
                         }
                     }
                     position = block.next;
-                } else {
+                } else if (expression) {
                     const value = this.templateFieldValue(context, expression);
-                    output += expression === "noteLink" ? (value || "") : this.templateEscape(value);
+                    const rangeKey = expression.startsWith(".") ? expression.slice(1) : "";
+                    const raw = rawFields.has(expression) || rawRangeFields.has(rangeKey);
+                    if (raw) output += typeof value === "string" ? value : "";
+                    else output += this.templateEscape(value);
                 }
             }
             return output;
@@ -2129,6 +4545,11 @@ class ZoteroNotesPlugin extends Plugin {
             if (startTag < 0) throw new Error(`模板缺少 {{end}}`);
             const finish = source.indexOf("}}", startTag + 2);
             if (finish < 0) throw new Error("模板表达式未闭合");
+            const nextOpen = source.indexOf("{{", startTag + 2);
+            if (nextOpen >= 0 && nextOpen < finish) {
+                position = nextOpen;
+                continue;
+            }
             const expression = source.slice(startTag + 2, finish).trim();
             if (/^(?:if|range)\s/.test(expression)) depth++;
             if (expression === "else" && depth === 1 && elseIndex < 0) {
@@ -2151,7 +4572,188 @@ class ZoteroNotesPlugin extends Plugin {
     }
 
     initialNoteMarkdown(item, noteDocId) {
-        return this.renderSafeTemplate(this.settings.noteTemplate, item, noteDocId);
+        const template = typeof this.settings?.noteTemplate === "string" ? this.settings.noteTemplate : DEFAULT_SETTINGS.noteTemplate;
+        return this.renderSafeTemplate(template, item, noteDocId);
+    }
+
+    homeTemplate() {
+        const template = typeof this.settings?.homeTemplate === "string" ? this.settings.homeTemplate : "";
+        return template.trim() ? template : DEFAULT_HOME_TEMPLATE;
+    }
+
+    async homepageMarkdown(item, noteDocId) {
+        const extras = await this.homeTemplateExtras(item, noteDocId);
+        const rendered = this.renderSafeTemplate(this.homeTemplate(), item, noteDocId, extras).trim();
+        if (rendered) return rendered + "\n";
+        const fallback = this.renderSafeTemplate(DEFAULT_HOME_TEMPLATE, item, noteDocId, extras).trim();
+        return (fallback || `# ${markdownText(itemTitle(item))}`) + "\n";
+    }
+
+    async attachmentFileFacts(attachment, isPdf) {
+        if (!this.isFileAttachment(attachment)) return {};
+        try {
+            const result = await this.zoteroRequest(`${USER_PREFIX}/items/${attachment.key}/file/view/url`);
+            const filePath = filePathFromZoteroUrl(cleanText(result?.data));
+            if (!filePath) return {};
+            const fs = this.nodeRequire("fs");
+            const stats = fs.statSync(filePath);
+            const size = Number(stats.size) || 0;
+            let pages = 0;
+            if (isPdf && size > 0) {
+                const cacheKey = `${attachment.key}:${size}:${Number(stats.mtimeMs) || 0}`;
+                this.pdfPageCache ||= new Map();
+                if (this.pdfPageCache.has(cacheKey)) pages = this.pdfPageCache.get(cacheKey);
+                else {
+                    try {
+                        pages = pdfPageCountFromBytes(fs.readFileSync(filePath));
+                        if (this.pdfPageCache.size > 200) this.pdfPageCache.clear();
+                        this.pdfPageCache.set(cacheKey, pages);
+                    } catch {
+                        pages = 0;
+                    }
+                }
+            }
+            return { filePath, size, pages, modified: Number(stats.mtimeMs) || 0 };
+        } catch (error) {
+            if (error?.name === "AbortError") throw error;
+            return {};
+        }
+    }
+
+    async attachmentHomeEntries(item) {
+        const ledger = await this.attachmentLedgerData();
+        const ledgerEntries = ledger?.entries || {};
+        const serverID = this.library?.serverID || "";
+        const itemKey = item?.key || "";
+        const attachments = Array.isArray(item?.attachments) ? item.attachments : [];
+        const rows = await Promise.all(attachments.map(async (attachment) => {
+            const data = attachment?.data || {};
+            const key = cleanText(attachment?.key || data.key);
+            const filename = cleanText(data.filename) || cleanText(data.title) || key;
+            const title = cleanText(data.title) || filename;
+            const contentType = cleanText(data.contentType);
+            const isPdf = contentType === "application/pdf" || /\.pdf$/i.test(filename);
+            const facts = await this.attachmentFileFacts(attachment, isPdf);
+            const ledgerEntry = ledgerEntries[this.attachmentLedgerKey(itemKey, key, serverID)] || null;
+            const imported = !!ledgerEntry?.assetPath;
+            const translated = ledgerEntry?.translation === true || isTranslationFilename(`${data.title || ""} ${data.filename || ""}`);
+            const importedLink = imported ? attachmentMarkdownLink(ledgerEntry.assetPath, ledgerEntry.filename || filename) : "";
+            const sizeText = facts.size ? formatByteSize(facts.size) : "-";
+            const pagesText = facts.pages ? String(facts.pages) : "-";
+            const openLink = isPdf && this.isFileAttachment(attachment) ? `[打开](zotero://open-pdf/library/items/${key})` : "-";
+            return {
+                key,
+                title,
+                filename,
+                type: contentType || (isPdf ? "application/pdf" : "-"),
+                typeText: contentType ? contentType.replace(/^application\//, "").toUpperCase() : (isPdf ? "PDF" : "-"),
+                linkMode: cleanText(data.linkMode),
+                size: Number(facts.size) || 0,
+                sizeText,
+                pages: Number(facts.pages) || 0,
+                pagesText,
+                imported,
+                importedText: imported ? "已导入" : "未导入",
+                importedPath: imported ? ledgerEntry.assetPath : "",
+                importedAt: imported ? Number(ledgerEntry.importedAt) || 0 : 0,
+                importedLink,
+                siyuanLink: importedLink || "-",
+                openLink,
+                selectLink: `[选中](zotero://select/library/items/${key})`,
+                translated,
+                translatedText: translated ? "已翻译 / 译稿" : "未翻译"
+            };
+        }));
+        const importedCount = rows.filter((row) => row.imported).length;
+        const ledgerTranslated = Object.entries(ledgerEntries).some(([entryKey, entry]) => (
+            (entry.itemKey === itemKey || entryKey.includes(`:${itemKey}:`))
+            && (entry.translation === true || /:translation:/.test(entry.attachmentKey || entryKey))
+        ));
+        const jobTranslated = this.translationJobs?.get?.(itemKey)?.status === "completed";
+        const translated = ledgerTranslated || jobTranslated || rows.some((row) => row.translated);
+        return { rows, attachmentCount: rows.length, importedCount, translated };
+    }
+
+    metadataTableMarkdown(item, info, readState = null) {
+        const data = item?.data || {};
+        const state = readState || this.readStateFor(item?.key);
+        const journal = data.publicationTitle || data.journalAbbreviation || data.conferenceName || data.bookTitle || "";
+        const lines = [
+            `> - **标题：**  ${markdownText(itemTitle(item))}`,
+            `> - **作者：**  ${markdownText(itemAuthors(item))}`,
+            `> - **年份：**  ${markdownText(itemYear(item))}`,
+            `> - **期刊：**  ${markdownText(journal)}`,
+            `> - **DOI：**  ${markdownText(data.DOI || data.doi || "")}`
+        ];
+        if (cleanText(data.itemType)) lines.push(`> - **类型：**  ${markdownText(data.itemType)}`);
+        const volumeIssuePages = [
+            data.volume ? `卷 ${data.volume}` : "",
+            data.issue ? `期 ${data.issue}` : "",
+            data.pages ? `页 ${data.pages}` : ""
+        ].filter(Boolean).join(" · ");
+        if (volumeIssuePages) lines.push(`> - **卷期页：**  ${markdownText(volumeIssuePages)}`);
+        if (cleanText(data.url)) lines.push(`> - **链接：**  ${markdownText(data.url)}`);
+        let citeKey = "";
+        try { citeKey = this.citeKeyFor(item); } catch {}
+        if (cleanText(citeKey)) lines.push(`> - **引用键：**  ${markdownText(citeKey)}`);
+        lines.push(`> - **附件：**  ${info.attachmentCount} 个（已导入思源 ${info.importedCount}）`);
+        lines.push(`> - **翻译：**  ${info.translated ? "已翻译" : "未翻译"}`);
+        lines.push(`> - **${this.t("readStatus")}：**  ${markdownText(this.readStatusLabel(state))}`);
+        const progressText = state?.progress === null || state?.progress === undefined ? this.t("readProgressUnset") : `${state.progress}%`;
+        lines.push(`> - **${this.t("readProgress")}：**  ${markdownText(progressText)}`);
+        return lines.join("\n");
+    }
+
+    attachmentTableMarkdown(info) {
+        // 思源原生 Markdown 表格不能由插件稳定设列宽：用短表头、短状态并精简列数来适配窄宽度。
+        const lines = [
+            "| 文件 | 大小 | 页数 | 状态 | Zotero | 思源 |",
+            "| --- | --- | --- | --- | --- | --- |"
+        ];
+        if (!info.rows.length) {
+            lines.push("| - | - | - | - | - | - |");
+            return lines.join("\n");
+        }
+        info.rows.forEach((row) => {
+            const label = row.filename || row.title || row.key || "-";
+            const statuses = [row.importedText];
+            if (row.translated) statuses.push("译稿");
+            const zoteroCell = row.openLink !== "-" ? `${row.openLink} · ${row.selectLink}` : row.selectLink;
+            const siyuanCell = row.imported && row.importedPath ? attachmentMarkdownLink(row.importedPath, "打开") : "-";
+            lines.push(`| ${tableText(label)} | ${tableText(row.sizeText)} | ${tableText(row.pagesText)} | ${tableText(statuses.join(" · "))} | ${zoteroCell} | ${siyuanCell} |`);
+        });
+        return lines.join("\n");
+    }
+
+    async homeTemplateExtras(item) {
+        const info = await this.attachmentHomeEntries(item);
+        const data = item?.data || {};
+        const tags = (data.tags || []).map((tag) => tag?.tag || tag).filter(Boolean);
+        const readState = this.readStateFor(item?.key);
+        const readStatus = readState.status || "";
+        const readStatusText = this.readStatusLabel(readState);
+        const readProgressText = readState.progress === null ? this.t("readProgressUnset") : `${readState.progress}%`;
+        const readSummary = readState.progress === null ? readStatusText : `${readStatusText} · ${readProgressText}`;
+        const syncSummary = `> - **附件：**  ${info.attachmentCount} 个（已导入思源 ${info.importedCount}）\n> - **翻译：**  ${info.translated ? "已翻译" : "未翻译"}`;
+        return {
+            attachments: info.rows,
+            attachmentCount: info.attachmentCount,
+            importedCount: info.importedCount,
+            translated: info.translated,
+            translatedText: info.translated ? "已翻译" : "未翻译",
+            readStatus,
+            readStatusText,
+            readProgress: readState.progress === null ? "" : String(readState.progress),
+            readProgressText,
+            readSummary,
+            metadataTable: this.metadataTableMarkdown(item, info, readState),
+            attachmentTable: this.attachmentTableMarkdown(info),
+            tagList: tags.map((tag) => `- ${markdownText(tag)}`).join("\n"),
+            syncSummary,
+            refreshButton: `[刷新](zotero-notes://refresh?item=${encodeURIComponent(item?.key || "")})`,
+            editButton: `[编辑条目](zotero-notes://edit?item=${encodeURIComponent(item?.key || "")})`,
+            updatedAt: formatLocalTimestamp(new Date())
+        };
     }
 
     newBlockId() {
@@ -2312,7 +4914,7 @@ class ZoteroNotesPlugin extends Plugin {
                 errors.push(`${itemTitle(item)}：${errorMessage(error)}`);
             }
         }
-        if (errors.length) showMessage(`部分数据库同步失败：${errors.slice(0, 3).join("；")}`, 8000);
+        if (errors.length) this.notify(`部分数据库同步失败：${errors.slice(0, 3).join("；")}`, FAILURE_MESSAGE_MS);
     }
 
     async openPaperDatabase(name = "") {
@@ -2375,13 +4977,25 @@ class ZoteroNotesPlugin extends Plugin {
         if (candidates.length > 50) list.append(element("div", "siyuan-plugin-zotero-notes__settings-hint", `仅显示前 50 条，共 ${candidates.length} 条`));
         dialog.element.querySelector(".b3-button--cancel").addEventListener("click", () => dialog.destroy());
         dialog.element.querySelector("[data-intake-confirm]").addEventListener("click", () => {
-            const keys = Array.from(list.querySelectorAll("input[type=checkbox]")).filter((box) => box.checked).map((box) => box.dataset.itemKey);
+            const boxes = Array.from(list.querySelectorAll("input[type=checkbox]"));
+            const keys = boxes.filter((box) => box.checked).map((box) => box.dataset.itemKey);
+            const uncheckedKeys = boxes.filter((box) => !box.checked).map((box) => box.dataset.itemKey);
             const library = cleanText(select.value) || this.settings.defaultPaperLibrary;
             dialog.destroy();
             this.enqueue(async () => {
                 const { imported, errors } = await this.intakePapers(keys, library);
                 // 有条目失败时不推进基线，失败的文献下次仍会被列出。
-                if (!errors.length) await this.updateSettings({ lastIntakeTime: now });
+                // 候选超过 50 条时只渲染前 50 条，剩余文献还没被处理，同样不能推进基线。
+                if (!errors.length && candidates.length <= 50) {
+                    // 只勾选了一部分时不能推进到 now：未勾选的候选 dateAdded 早于 now，会被永久丢弃。
+                    const pending = uncheckedKeys
+                        .map((key) => this.library.items.find((item) => item.key === key))
+                        .filter(Boolean)
+                        .map((item) => Date.parse(item.data?.dateAdded || ""))
+                        .filter((added) => Number.isFinite(added));
+                    const nextBaseline = pending.length ? new Date(Math.min(...pending) - 1).toISOString() : now;
+                    await this.updateSettings({ lastIntakeTime: nextBaseline });
+                }
                 showMessage(errors.length
                     ? `${this.t("intakeDone")} ${imported}；失败 ${errors.length} 条：${errors.slice(0, 2).join("；")}`
                     : `${this.t("intakeDone")} ${imported}`, 8000);
@@ -2398,8 +5012,16 @@ class ZoteroNotesPlugin extends Plugin {
             const item = this.library.items.find((candidate) => candidate.key === key);
             if (!item) continue;
             try {
-                await this.createOrOpen(item, { openTab: false });
+                const opened = await this.createOrOpen(item, { openTab: false });
                 const binding = this.bindings[this.bindingKey(item.key)];
+                // createOrOpen 在绑定文档缺失时只返回状态、不抛错（recovery-required 等），这类文献不能算已入库：
+                // 不建数据库行、不推进基线，下一次仍会被列出。
+                const status = opened && opened.status ? String(opened.status) : "";
+                const parentDocId = (opened && opened.parentDocId) || (binding && binding.parentDocId) || "";
+                if (status || !parentDocId) {
+                    errors.push(`${itemTitle(item)}：${status || "未生成论文页文档"}`);
+                    continue;
+                }
                 if (binding && binding.library !== target) {
                     binding.library = target;
                     await this.saveBinding(binding);
@@ -2536,29 +5158,1484 @@ class ZoteroNotesPlugin extends Plugin {
             const local = path ? `[${markdownLinkText(name)}](${path})` : markdownText(attachment.data?.url || "");
             const select = `[选中](zotero://select/library/items/${attachment.key})`;
             const isPDF = attachment.data?.contentType === "application/pdf" || /\.pdf$/i.test(attachment.data?.filename || "");
-            const open = isPDF ? `[打开](zotero://open-pdf/library/items/${attachment.key})` : "-";
+            // 链接型附件（imported_url / linked_url）没有本地文件，zotero://open-pdf 会被 Zotero 静默拒绝，
+            // 所以只有文件型附件才给「打开」链接；「选中」一列对所有附件照旧。
+            const open = isPDF && this.isFileAttachment(attachment) ? `[打开](zotero://open-pdf/library/items/${attachment.key})` : "-";
             lines.push(`| ${tableText(name)} | ${local} | ${select} | ${open} |`);
         });
         if (!attachments.length) lines.push("| - | - | - | - |");
         return lines.join("\n");
     }
 
-    async refreshMetadata(item) {
-        const binding = this.bindings[this.bindingKey(item.key)];
-        if (!binding) return;
-        const markdown = await this.metadataMarkdown(item, binding.noteDocId);
-        await this.request("/api/block/updateBlock", {
-            dataType: "markdown",
-            data: markdown,
-            id: binding.parentDocId
-        });
-        showMessage(this.t("metadataRefreshed"));
+    async refreshMetadata(item, options = {}) {
+        const result = await this.refreshHomepage(item, { fresh: true, notify: options.notify !== false });
+        if (result?.status === "skipped") return;
+        return result;
     }
 
-    async prepareNoteSyncPreview(binding) {
+    // ---- 条目写回（编辑）与永久删除 ----
+
+    async itemTypeFieldNames(itemType) {
+        const type = cleanText(itemType) || "journalArticle";
+        this.itemTypeFieldCache ||= new Map();
+        if (this.itemTypeFieldCache.has(type)) return this.itemTypeFieldCache.get(type);
+        let fields = null;
+        try {
+            const result = await this.zoteroRequest(`/itemTypeFields?itemType=${encodeURIComponent(type)}`);
+            const raw = result?.data;
+            const list = Array.isArray(raw) ? raw : Array.isArray(raw?.fields) ? raw.fields : null;
+            if (list) {
+                const names = list.map((entry) => cleanText(typeof entry === "string" ? entry : entry?.field || entry?.name)).filter(Boolean);
+                if (names.length) fields = names;
+            }
+        } catch (error) {
+            if (error?.name === "AbortError") throw error;
+        }
+        this.itemTypeFieldCache.set(type, fields);
+        return fields;
+    }
+
+    itemEditFields(itemType, data, supportedFields) {
+        return itemEditFieldSpecs(itemType, data, supportedFields);
+    }
+
+    async loadItemForEdit(item) {
+        const key = cleanText(item?.key);
+        if (!key) throw new Error(this.t("itemUnavailable"));
+        let raw = null;
+        try {
+            const result = await this.zoteroRequest(`${USER_PREFIX}/items/${key}`);
+            if (result?.data?.data) raw = result.data;
+        } catch (error) {
+            if (error?.name === "AbortError") throw error;
+            throw new Error(`${this.t("editLoadFailed")}：${errorMessage(error)}`);
+        }
+        if (!raw?.data) throw new Error(this.t("itemUnavailable"));
+        const data = { ...raw.data };
+        const itemType = cleanText(data.itemType) || "journalArticle";
+        const supported = await this.itemTypeFieldNames(itemType);
+        const fields = this.itemEditFields(itemType, data, supported);
+        const version = raw.version ?? item?.version ?? 0;
+        return { item: raw, version, libraryID: raw.library?.id || "", itemType, data, fields };
+    }
+
+    applyItemToLibraryCache(item) {
+        if (!item?.key || !this.library) return item;
+        const items = Array.isArray(this.library.items) ? this.library.items : [];
+        const index = items.findIndex((entry) => entry?.key === item.key);
+        const attachments = Array.isArray(item.attachments) ? item.attachments : (index >= 0 ? items[index].attachments || [] : []);
+        const next = { ...item, attachments, stale: false };
+        if (index >= 0) items[index] = { ...items[index], ...next };
+        else items.push(next);
+        this.library.items = items;
+        if (this.library.itemObjects && typeof this.library.itemObjects === "object") {
+            this.library.itemObjects[item.key] = { ...(this.library.itemObjects[item.key] || {}), ...item, attachments: undefined };
+        }
+        return next;
+    }
+
+    async persistLibraryCache() {
+        if (typeof this.saveData !== "function" || !this.library) return;
+        await this.saveData("library-cache.json", {
+            serverID: this.library.serverID,
+            importedAt: this.library.importedAt,
+            itemObjects: this.library.itemObjects || {},
+            collectionObjects: this.library.collectionObjects || {}
+        });
+    }
+
+    async refreshHomepageAfterChange(item) {
+        if (typeof this.refreshHomepage !== "function") return { status: "skipped" };
+        try {
+            return await this.refreshHomepage(item, { notify: false, skipProgressSync: true });
+        } catch (error) {
+            if (error?.name === "AbortError") throw error;
+            return { status: "failed", error: errorMessage(error) };
+        }
+    }
+
+    // 写回条目字段：PATCH 只带改动过的字段，并强制附带 If-Unmodified-Since-Version。
+    // 412 原样抛出给上层选择「重新加载最新数据」或「保留修改」，绝不无条件覆盖。
+    async writeItemEdit(itemKey, version, patch) {
+        const key = cleanText(itemKey);
+        if (!key) throw new Error(this.t("itemUnavailable"));
+        if (!patch || typeof patch !== "object" || !Object.keys(patch).length) return { status: "unchanged" };
+        await this.withWriteKey((apiKey) => this.zoteroRequest(`${USER_PREFIX}/items/${key}`, {
+            method: "PATCH",
+            apiKey,
+            serverID: this.library.serverID,
+            headers: { "If-Unmodified-Since-Version": String(version) },
+            body: patch
+        }));
+        let fresh = null;
+        try {
+            const result = await this.zoteroRequest(`${USER_PREFIX}/items/${key}`);
+            if (result?.data?.data) fresh = result.data;
+        } catch (error) {
+            if (error?.name === "AbortError") throw error;
+        }
+        const cached = (this.library?.items || []).find((entry) => entry?.key === key) || null;
+        const merged = fresh
+            ? { ...fresh, attachments: cached?.attachments || [] }
+            : { ...(cached || { key, data: {} }), version: Number(version) + 1, data: { ...(cached?.data || {}), ...patch } };
+        const next = this.applyItemToLibraryCache(merged);
+        await this.persistLibraryCache();
+        await this.refreshHomepageAfterChange(next);
+        if (typeof this.render === "function") this.render();
+        return { status: "saved", item: next };
+    }
+
+    openItemEditDialog(item) {
+        if (!item?.key) return null;
+        const dialog = new Dialog({
+            title: this.t("editItemTitle"),
+            content: `<div class="b3-dialog__content siyuan-plugin-zotero-notes__dialog-body siyuan-plugin-zotero-notes__edit-dialog-body">
+                    <p class="siyuan-plugin-zotero-notes__meta" data-edit-loading>${escapeHTML(this.t("editLoading"))}</p>
+                    <div class="siyuan-plugin-zotero-notes__edit-banner" data-edit-banner hidden></div>
+                    <div class="siyuan-plugin-zotero-notes__edit-fields" data-edit-fields></div>
+                </div>
+                <div class="b3-dialog__action siyuan-plugin-zotero-notes__dialog-action">
+                    <button class="b3-button b3-button--cancel" data-edit-cancel>${escapeHTML(this.t("cancel"))}</button>
+                    <button class="b3-button b3-button--outline" data-edit-save disabled>${escapeHTML(this.t("save"))}</button>
+                </div>`,
+            width: "min(680px, calc(100vw - 24px))",
+            height: "min(720px, calc(100dvh - 48px))"
+        });
+        this.prepareDialog(dialog);
+        const loading = dialog.element.querySelector("[data-edit-loading]");
+        const banner = dialog.element.querySelector("[data-edit-banner]");
+        const fieldsHost = dialog.element.querySelector("[data-edit-fields]");
+        const cancel = dialog.element.querySelector("[data-edit-cancel]");
+        const save = dialog.element.querySelector("[data-edit-save]");
+        if (cancel) cancel.addEventListener("click", () => dialog.destroy());
+        const state = { dialog, itemKey: item.key, load: null, saving: false };
+        const clearBanner = () => {
+            if (!banner) return;
+            banner.hidden = true;
+            banner.innerHTML = "";
+            banner.className = "siyuan-plugin-zotero-notes__edit-banner";
+        };
+        const revealBanner = () => {
+            // 横幅在可滚动表单里：用户可能停在摘要等下方字段，提示出现后必须能直接看到。
+            try { banner?.scrollIntoView?.({ block: "nearest" }); } catch {}
+        };
+        const showBanner = (kind, html) => {
+            if (!banner) return;
+            banner.className = `siyuan-plugin-zotero-notes__edit-banner siyuan-plugin-zotero-notes__edit-banner--${kind}`;
+            banner.innerHTML = html;
+            banner.hidden = false;
+            revealBanner();
+        };
+        const fieldValue = (loaded, spec) => {
+            if (spec.kind === "creators") return creatorsToText(loaded.data.creators);
+            if (spec.kind === "tags") return tagsToText(loaded.data.tags);
+            return String(loaded.data[spec.key] ?? "");
+        };
+        const renderForm = (loaded, overrides = null) => {
+            state.load = loaded;
+            if (fieldsHost) {
+                fieldsHost.innerHTML = loaded.fields.map((spec) => {
+                    const label = escapeHTML(this.t(spec.labelKey));
+                    const controlId = `zotero-edit-${spec.key}`;
+                    if (spec.kind === "textarea" || spec.kind === "creators") {
+                        const hint = spec.kind === "creators" ? `<small class="siyuan-plugin-zotero-notes__edit-hint">${escapeHTML(this.t("editAuthorsHint"))}</small>` : "";
+                        return `<label class="siyuan-plugin-zotero-notes__edit-field" for="${controlId}"><span class="siyuan-plugin-zotero-notes__edit-label">${label}</span><textarea id="${controlId}" class="b3-text-field siyuan-plugin-zotero-notes__edit-input siyuan-plugin-zotero-notes__edit-textarea" rows="${spec.kind === "creators" ? 4 : 6}" data-edit-field="${escapeHTML(spec.key)}"></textarea>${hint}</label>`;
+                    }
+                    const hint = spec.kind === "tags" ? `<small class="siyuan-plugin-zotero-notes__edit-hint">${escapeHTML(this.t("editTagsHint"))}</small>` : "";
+                    return `<label class="siyuan-plugin-zotero-notes__edit-field" for="${controlId}"><span class="siyuan-plugin-zotero-notes__edit-label">${label}</span><input id="${controlId}" class="b3-text-field siyuan-plugin-zotero-notes__edit-input" type="text" data-edit-field="${escapeHTML(spec.key)}">${hint}</label>`;
+                }).join("");
+            }
+            loaded.fields.forEach((spec) => {
+                const control = dialog.element.querySelector(`[data-edit-field="${spec.key}"]`);
+                if (!control) return;
+                control.value = overrides && Object.prototype.hasOwnProperty.call(overrides, spec.key) ? overrides[spec.key] : fieldValue(loaded, spec);
+            });
+            const body = dialog.element.querySelector(".siyuan-plugin-zotero-notes__edit-dialog-body");
+            if (body) body.scrollTop = 0;
+            if (loading) loading.hidden = true;
+            if (save) save.disabled = false;
+        };
+        const reloadLatest = () => {
+            clearBanner();
+            if (loading) {
+                loading.hidden = false;
+                loading.textContent = this.t("editLoading");
+            }
+            if (save) save.disabled = true;
+            this.loadItemForEdit({ key: state.itemKey }).then((loaded) => {
+                renderForm(loaded);
+            }).catch((error) => {
+                if (save) save.disabled = true;
+                if (loading) {
+                    loading.hidden = false;
+                    loading.textContent = `${this.t("editLoadFailed")}：${errorMessage(error)}`;
+                }
+                showBanner("error", `<strong>${escapeHTML(this.t("editLoadFailed"))}</strong><div>${escapeHTML(errorMessage(error))}</div>`);
+            });
+        };
+        const showConflict = () => {
+            const versionText = state.load?.version ?? "";
+            showBanner("conflict", `<strong>${escapeHTML(this.t("editConflictTitle"))}</strong><div>${escapeHTML(this.t("editConflictDetail"))}${versionText !== "" ? `（v${escapeHTML(String(versionText))}）` : ""}</div><div class="siyuan-plugin-zotero-notes__edit-banner-actions"><button type="button" class="b3-button b3-button--outline" data-edit-reload>${escapeHTML(this.t("editReloadLatest"))}</button><button type="button" class="b3-button b3-button--text" data-edit-keep>${escapeHTML(this.t("editKeepMine"))}</button></div>`);
+            const reload = dialog.element.querySelector("[data-edit-reload]");
+            if (reload) reload.addEventListener("click", () => { if (!state.saving) reloadLatest(); });
+            const keep = dialog.element.querySelector("[data-edit-keep]");
+            if (keep) keep.addEventListener("click", () => clearBanner());
+        };
+        const submit = async () => {
+            if (state.saving || !state.load) return;
+            const values = {};
+            state.load.fields.forEach((spec) => {
+                const control = dialog.element.querySelector(`[data-edit-field="${spec.key}"]`);
+                values[spec.key] = control ? String(control.value ?? "") : "";
+            });
+            const patch = itemEditPatch(state.load, values);
+            if (!Object.keys(patch).length) {
+                showBanner("info", escapeHTML(this.t("editNoChanges")));
+                return;
+            }
+            clearBanner();
+            state.saving = true;
+            if (save) save.disabled = true;
+            try {
+                const result = await this.writeItemEdit(state.itemKey, state.load.version, patch);
+                dialog.destroy();
+                if (result?.status === "saved") this.notify(this.t("itemSaved"), 3000);
+            } catch (error) {
+                state.saving = false;
+                if (save) save.disabled = false;
+                if (error?.status === 412) {
+                    showConflict();
+                    return;
+                }
+                showBanner("error", `<strong>${escapeHTML(this.t("editFailed"))}</strong><div>${escapeHTML(errorMessage(error))}</div>`);
+                this.reportFailure(error);
+            }
+        };
+        if (save) save.addEventListener("click", () => { submit(); });
+        this.loadItemForEdit(item).then((loaded) => {
+            renderForm(loaded);
+        }).catch((error) => {
+            if (loading) {
+                loading.hidden = false;
+                loading.textContent = `${this.t("editLoadFailed")}：${errorMessage(error)}`;
+            }
+            showBanner("error", `<strong>${escapeHTML(this.t("editLoadFailed"))}</strong><div>${escapeHTML(errorMessage(error))}</div>`);
+        });
+        return dialog;
+    }
+
+    itemDeleteChildSummary(item) {
+        const key = item?.key;
+        const objects = this.library?.itemObjects && typeof this.library.itemObjects === "object" ? Object.values(this.library.itemObjects) : [];
+        const children = objects.filter((entry) => entry?.data?.parentItem === key);
+        const attachments = children.filter((entry) => entry?.data?.itemType === "attachment").length;
+        const notes = children.filter((entry) => entry?.data?.itemType === "note").length;
+        const cachedAttachments = Array.isArray(item?.attachments) ? item.attachments.length : 0;
+        return {
+            attachments: Math.max(attachments, cachedAttachments),
+            notes,
+            total: Math.max(children.length, attachments + notes, cachedAttachments)
+        };
+    }
+
+    // Zotero 本地 DELETE 是永久删除、不进回收站；版本头同样必须带上，避免删掉别人刚改过的条目。
+    async deleteItemFromZotero(item) {
+        const key = cleanText(item?.key);
+        if (!key) throw new Error(this.t("itemUnavailable"));
+        let version = item?.version;
+        let fresh = null;
+        const detail = await this.zoteroRequest(`${USER_PREFIX}/items/${key}`);
+        if (detail?.data?.data) fresh = detail.data;
+        if (fresh?.version !== undefined) version = fresh.version;
+        if (version === undefined || version === null) version = this.library?.itemObjects?.[key]?.version;
+        if (version === undefined || version === null) throw new Error(this.t("deleteMissingVersion"));
+        await this.withWriteKey((apiKey) => this.zoteroRequest(`${USER_PREFIX}/items/${key}`, {
+            method: "DELETE",
+            apiKey,
+            serverID: this.library.serverID,
+            headers: { "If-Unmodified-Since-Version": String(version) }
+        }));
+        const cachedItem = (this.library?.items || []).find((entry) => entry?.key === key)
+            || { ...(fresh || {}), ...item, data: { ...(item?.data || {}), ...(fresh?.data || {}) } };
+        const title = itemTitle(cachedItem);
+        this.library.items = (this.library.items || []).filter((entry) => entry?.key !== key);
+        if (this.library.itemObjects && typeof this.library.itemObjects === "object") {
+            Object.keys(this.library.itemObjects).forEach((objectKey) => {
+                const entry = this.library.itemObjects[objectKey];
+                if (objectKey === key || entry?.data?.parentItem === key) delete this.library.itemObjects[objectKey];
+            });
+        }
+        if (this.selectedItems?.delete) this.selectedItems.delete(key);
+        await this.persistLibraryCache();
+        const binding = this.bindings?.[this.bindingKey(key)];
+        if (binding) {
+            binding.stale = true;
+            binding.zoteroDeleted = true;
+            if (typeof this.saveData === "function") await this.saveData("bindings.json", this.bindings);
+            if (binding.parentDocId && typeof this.writeHomepage === "function" && typeof this.homepageMarkdown === "function") {
+                try {
+                    const notice = `> **${this.t("deletedHomepageNotice")}**：${this.t("deletedHomepageDetail")}`;
+                    const markdown = await this.homepageMarkdown(cachedItem, binding.noteDocId);
+                    await this.writeHomepage(cachedItem, binding, `${notice}\n\n${markdown}`);
+                } catch (error) {
+                    if (error?.name === "AbortError") throw error;
+                }
+            }
+        }
+        if (typeof this.render === "function") this.render();
+        return { status: "deleted", itemKey: key, title, bindingKept: !!binding, parentDocId: binding?.parentDocId || "", noteDocId: binding?.noteDocId || "" };
+    }
+
+    openDeleteItemDialog(target, options = {}) {
+        const source = Array.isArray(target) ? target : [target];
+        const items = [];
+        const seen = new Set();
+        source.forEach((entry) => {
+            if (!entry?.key || seen.has(entry.key)) return;
+            seen.add(entry.key);
+            items.push(entry);
+        });
+        if (!items.length) return null;
+        const single = items.length === 1;
+        const first = items[0];
+        const title = itemTitle(first);
+        const count = items.length;
+        const summary = items.reduce((total, entry) => {
+            const one = this.itemDeleteChildSummary(entry);
+            return {
+                attachments: total.attachments + one.attachments,
+                notes: total.notes + one.notes,
+                total: total.total + one.total
+            };
+        }, { attachments: 0, notes: 0, total: 0 });
+        const childText = summary.total
+            ? this.t("deleteChildrenKnown").replace("{attachments}", String(summary.attachments)).replace("{notes}", String(summary.notes))
+            : this.t("deleteChildrenUnknown");
+        let phrase = single
+            ? String(title).trim()
+            : this.t("deleteBatchConfirmPhrase").replace("{count}", String(count));
+        const targetBlock = single
+            ? `<div class="siyuan-plugin-zotero-notes__delete-item">
+                    <span class="siyuan-plugin-zotero-notes__edit-label">${escapeHTML(this.t("deleteTargetItem"))}</span>
+                    <strong>${escapeHTML(title)}</strong> <span class="siyuan-plugin-zotero-notes__meta">${escapeHTML(first.key)}</span>
+                </div>`
+            : `<div class="siyuan-plugin-zotero-notes__delete-items">
+                    <div class="siyuan-plugin-zotero-notes__edit-label" data-delete-target-count>${escapeHTML(this.t("deleteBatchTarget").replace("{count}", String(count)))}</div>
+                    <ul class="siyuan-plugin-zotero-notes__delete-list" data-delete-target-list>
+                        ${items.map((entry) => `<li data-delete-target-key="${escapeHTML(entry.key)}"><strong>${escapeHTML(itemTitle(entry))}</strong> <span class="siyuan-plugin-zotero-notes__meta">${escapeHTML(entry.key)}</span></li>`).join("")}
+                    </ul>
+                </div>`;
+        const confirmCheck = single
+            ? this.t("deleteConfirmCheck")
+            : this.t("deleteBatchConfirmCheck").replace("{count}", String(count));
+        const confirmLabel = single
+            ? this.t("deleteConfirmTitleLabel")
+            : this.t("deleteBatchConfirmTitleLabel").replace("{phrase}", phrase);
+        const dialog = new Dialog({
+            title: this.t("deleteItemTitle"),
+            content: `<div class="b3-dialog__content siyuan-plugin-zotero-notes__dialog-body siyuan-plugin-zotero-notes__delete-dialog-body">
+                    <div class="siyuan-plugin-zotero-notes__delete-warning">
+                        <strong>${escapeHTML(this.t("deletePermanentTitle"))}</strong>
+                        <p>${escapeHTML(this.t("deletePermanentDetail"))}</p>
+                        <p>${escapeHTML(this.t("deleteKeepsSiyuan"))}</p>
+                    </div>
+                    ${targetBlock}
+                    <p class="siyuan-plugin-zotero-notes__delete-children">${escapeHTML(childText)}</p>
+                    <label class="siyuan-plugin-zotero-notes__delete-check">
+                        <input type="checkbox" data-delete-confirm-check>
+                        <span data-delete-confirm-check-label>${escapeHTML(confirmCheck)}</span>
+                    </label>
+                    <label class="siyuan-plugin-zotero-notes__edit-field">
+                        <span class="siyuan-plugin-zotero-notes__edit-label" data-delete-confirm-title-label>${escapeHTML(confirmLabel)}</span>
+                        <input class="b3-text-field siyuan-plugin-zotero-notes__edit-input" type="text" data-delete-confirm-title autocomplete="off" placeholder="${escapeHTML(phrase)}">
+                    </label>
+                    <div class="siyuan-plugin-zotero-notes__edit-banner" data-delete-banner hidden></div>
+                </div>
+                <div class="b3-dialog__action siyuan-plugin-zotero-notes__dialog-action">
+                    <button class="b3-button b3-button--cancel" data-delete-cancel>${escapeHTML(this.t("cancel"))}</button>
+                    <button class="b3-button siyuan-plugin-zotero-notes__delete-confirm" data-delete-confirm-button disabled>${escapeHTML(this.t("deleteConfirmButton"))}</button>
+                </div>`,
+            width: "min(600px, calc(100vw - 24px))"
+        });
+        this.prepareDialog(dialog);
+        const check = dialog.element.querySelector("[data-delete-confirm-check]");
+        const titleInput = dialog.element.querySelector("[data-delete-confirm-title]");
+        const cancel = dialog.element.querySelector("[data-delete-cancel]");
+        const confirm = dialog.element.querySelector("[data-delete-confirm-button]");
+        const banner = dialog.element.querySelector("[data-delete-banner]");
+        const targetCount = dialog.element.querySelector("[data-delete-target-count]");
+        const targetList = dialog.element.querySelector("[data-delete-target-list]");
+        const checkLabel = dialog.element.querySelector("[data-delete-confirm-check-label]");
+        const titleLabel = dialog.element.querySelector("[data-delete-confirm-title-label]");
+        // blocked：412 冲突或部分删除后按钮必须保持不可点，直到用户取消并重新打开确认最新版本。
+        const state = { busy: false, blocked: false };
+        const satisfied = () => !!check?.checked && String(titleInput?.value || "").trim() === String(phrase);
+        const syncButton = () => {
+            if (!confirm) return;
+            confirm.disabled = state.busy || state.blocked || !satisfied();
+            confirm.textContent = state.busy ? this.t("deleteRunning") : this.t("deleteConfirmButton");
+        };
+        const showError = (message, heading = this.t("deleteFailed")) => {
+            if (!banner) return;
+            banner.className = "siyuan-plugin-zotero-notes__edit-banner siyuan-plugin-zotero-notes__edit-banner--error";
+            banner.innerHTML = `<strong>${escapeHTML(heading)}</strong><div>${escapeHTML(message)}</div>`;
+            banner.hidden = false;
+            try { banner.scrollIntoView?.({ block: "nearest" }); } catch {}
+        };
+        check?.addEventListener("change", syncButton);
+        titleInput?.addEventListener("input", syncButton);
+        cancel?.addEventListener("click", () => dialog.destroy());
+        confirm?.addEventListener("click", () => {
+            if (state.busy || state.blocked || !satisfied()) return;
+            state.busy = true;
+            syncButton();
+            if (banner) banner.hidden = true;
+            const run = async () => {
+                const deleted = [];
+                let failure = null;
+                for (const entry of items) {
+                    if (!single && confirm) confirm.textContent = `${this.t("deleteRunning")} ${deleted.length + 1}/${count}`;
+                    try {
+                        const result = await this.deleteItemFromZotero(entry);
+                        deleted.push({ entry, result });
+                    } catch (error) {
+                        failure = { entry, error };
+                        break;
+                    }
+                }
+                return { deleted, failure };
+            };
+            run().then(({ deleted, failure }) => {
+                const deletedKeys = deleted.map((entry) => entry.entry.key);
+                if (!failure) {
+                    state.busy = false;
+                    dialog.destroy();
+                    if (single) this.notify(`${this.t("itemDeleted")}：${title}`, 4000);
+                    else this.notify(this.t("deleteBatchDeleted").replace("{count}", String(count)), 4000);
+                    if (typeof options.onDeleted === "function") {
+                        try { options.onDeleted({ items, keys: deletedKeys }); } catch {}
+                    }
+                    return;
+                }
+                state.busy = false;
+                if (failure.error?.status === 412 || deletedKeys.length) state.blocked = true;
+                const message = failure.error?.status === 412 ? this.t("deleteConflict") : errorMessage(failure.error);
+                const failedTitle = itemTitle(failure.entry);
+                if (deletedKeys.length) {
+                    // 部分成功后，弹窗只保留尚未删除的条目，清空确认输入并继续保持禁用，避免旧的数量/标题与后台列表矛盾。
+                    const deletedSet = new Set(deletedKeys);
+                    const remainingCount = Math.max(1, items.length - deletedKeys.length);
+                    if (targetCount) targetCount.textContent = this.t("deleteBatchTarget").replace("{count}", String(remainingCount));
+                    if (targetList) {
+                        const listRows = targetList.children ? Array.from(targetList.children) : [];
+                        listRows.forEach((row) => {
+                            const rowKey = row?.dataset?.deleteTargetKey || row?.getAttribute?.("data-delete-target-key") || "";
+                            if (!deletedSet.has(rowKey)) return;
+                            if (typeof row.remove === "function") row.remove();
+                            else if (Array.isArray(targetList.children)) targetList.children = targetList.children.filter((child) => child !== row);
+                        });
+                    }
+                    phrase = this.t("deleteBatchConfirmPhrase").replace("{count}", String(remainingCount));
+                    if (checkLabel) checkLabel.textContent = this.t("deleteBatchConfirmCheck").replace("{count}", String(remainingCount));
+                    if (titleLabel) titleLabel.textContent = this.t("deleteBatchConfirmTitleLabel").replace("{phrase}", phrase);
+                    if (titleInput) {
+                        titleInput.value = "";
+                        titleInput.setAttribute("placeholder", phrase);
+                    }
+                    if (check) check.checked = false;
+                }
+                syncButton();
+                if (deletedKeys.length && typeof options.onDeleted === "function") {
+                    try { options.onDeleted({ items: deleted.slice().map((entry) => entry.entry), keys: deletedKeys }); } catch {}
+                }
+                if (deletedKeys.length) {
+                    const partialMessage = this.t("deletePartialFailure")
+                        .replace("{deleted}", () => String(deletedKeys.length))
+                        .replace("{title}", () => failedTitle)
+                        .replace("{key}", () => failure.entry.key)
+                        .replace("{reason}", () => message);
+                    showError(partialMessage, this.t("deletePartialTitle"));
+                    this.notify(partialMessage, FAILURE_MESSAGE_MS);
+                    return;
+                }
+                showError(message);
+                this.reportFailure(failure.error);
+            }).catch((error) => {
+                state.busy = false;
+                syncButton();
+                showError(errorMessage(error));
+                this.reportFailure(error);
+            });
+        });
+        syncButton();
+        return dialog;
+    }
+
+    async resourceAttachmentRows() {
+        const ledger = await this.attachmentLedgerData();
+        const entries = ledger?.entries || {};
+        const serverID = this.library?.serverID || "";
+        const rows = [];
+        for (const item of (this.library?.items || [])) {
+            if (!item?.key) continue;
+            for (const attachment of (item.attachments || [])) {
+                const data = attachment?.data || {};
+                const attachmentKey = cleanText(attachment?.key || data.key);
+                if (!attachmentKey) continue;
+                const ledgerEntry = entries[this.attachmentLedgerKey(item.key, attachmentKey, serverID)] || null;
+                const filename = cleanText(data.filename) || cleanText(data.title) || attachmentKey;
+                const contentType = cleanText(data.contentType);
+                const isPdf = contentType === "application/pdf" || /\.pdf$/i.test(filename);
+                const imported = !!ledgerEntry?.assetPath;
+                const translated = ledgerEntry?.translation === true || isTranslationFilename(`${data.title || ""} ${data.filename || ""}`);
+                rows.push({
+                    key: `${item.key}:${attachmentKey}`,
+                    attachmentKey,
+                    itemKey: item.key,
+                    itemTitle: itemTitle(item),
+                    title: cleanText(data.title) || filename,
+                    filename,
+                    typeText: contentType ? contentType.replace(/^application\//, "").toUpperCase() : (isPdf ? "PDF" : ""),
+                    isFile: this.isFileAttachment(attachment),
+                    isPdf,
+                    imported,
+                    assetPath: imported ? cleanText(ledgerEntry.assetPath) : "",
+                    translated,
+                    attachment
+                });
+            }
+        }
+        return rows;
+    }
+
+    resourceNoteRows() {
+        const rows = [];
+        const seen = new Set();
+        const items = Array.isArray(this.library?.items) ? this.library.items : [];
+        for (const [key, binding] of Object.entries(this.bindings || {})) {
+            if (!binding || typeof binding !== "object") continue;
+            const item = items.find((candidate) => candidate?.key === binding.itemKey) || null;
+            const fallbackTitle = cleanText(binding.path || binding.itemKey) || "Untitled";
+            const base = {
+                bindingKey: key,
+                binding,
+                itemKey: cleanText(binding.itemKey) || "",
+                serverID: cleanText(binding.serverID) || "",
+                homeDocId: cleanText(binding.parentDocId) || "",
+                noteDocId: cleanText(binding.noteDocId) || "",
+                item,
+                title: item ? itemTitle(item) : fallbackTitle,
+                deleted: binding.zoteroDeleted === true
+            };
+            if (base.homeDocId && !seen.has(`home:${base.homeDocId}`)) {
+                seen.add(`home:${base.homeDocId}`);
+                rows.push({ ...base, key: `home:${base.homeDocId}`, kind: "home", docId: base.homeDocId });
+            }
+            if (base.noteDocId && !seen.has(`note:${base.noteDocId}`)) {
+                seen.add(`note:${base.noteDocId}`);
+                rows.push({ ...base, key: `note:${base.noteDocId}`, kind: "note", docId: base.noteDocId });
+            }
+        }
+        rows.sort((left, right) => {
+            const compare = left.title.localeCompare(right.title, undefined, { sensitivity: "base" });
+            if (compare !== 0) return compare;
+            if (left.kind !== right.kind) return left.kind === "home" ? -1 : 1;
+            return left.key.localeCompare(right.key);
+        });
+        return rows;
+    }
+
+    async runResourceImportTasks(tasks, onProgress) {
+        const list = Array.isArray(tasks) ? tasks : [];
+        const summary = { success: 0, skipped: 0, failed: 0, total: list.length };
+        for (let index = 0; index < list.length; index += 1) {
+            const task = list[index];
+            if (task?.skip) {
+                summary.skipped += 1;
+            } else {
+                try {
+                    const result = await this.importAttachmentToSiyuan(task.item, task.attachment);
+                    if (result?.status === "unchanged") summary.skipped += 1;
+                    else summary.success += 1;
+                } catch (error) {
+                    if (error?.name === "AbortError") throw error;
+                    summary.failed += 1;
+                }
+            }
+            if (typeof onProgress === "function") {
+                onProgress({ ...summary, current: index + 1, total: list.length, label: cleanText(task?.label) });
+            }
+        }
+        return summary;
+    }
+
+    openResourcePage() {
+        const state = {
+            tab: "items",
+            query: "",
+            filter: "all",
+            rows: { items: [], attachments: [], notes: [] },
+            selection: { items: new Set(), attachments: new Set(), notes: new Set() },
+            busy: false,
+            closed: false
+        };
+        const dialog = new Dialog({
+            title: this.t("resourcePage"),
+            content: '<div class="b3-dialog__content siyuan-plugin-zotero-notes__resource-host"></div>',
+            width: "min(1040px, calc(100vw - 24px))",
+            height: "min(760px, calc(100dvh - 48px))",
+            destroyCallback: () => { state.closed = true; }
+        });
+        this.prepareDialog(dialog);
+        const resourceContainer = dialog.element?.querySelector?.(".b3-dialog__container") || dialog.element;
+        resourceContainer?.classList?.add?.("siyuan-plugin-zotero-notes__resource-dialog");
+        const host = dialog.element?.querySelector?.(".b3-dialog__content") || null;
+        if (!host) return dialog;
+        host.classList.add("siyuan-plugin-zotero-notes__resource-host");
+        const root = element("div", "siyuan-plugin-zotero-notes__resource");
+        root.dataset.resourceRoot = "true";
+        host.append(root);
+
+        const makeButton = (className, text) => {
+            const button = element("button", className, text);
+            button.type = "button";
+            return button;
+        };
+        const tabDefs = [["items", "resourceTabItems"], ["attachments", "resourceTabAttachments"], ["notes", "resourceTabNotes"]];
+        const tabButtons = {};
+        const tabCounts = {};
+        const panels = {};
+        const lists = {};
+        const selectedLabels = {};
+        const selectAllButtons = {};
+        const clearButtons = {};
+        const actionButtons = { items: [], attachments: [], notes: [] };
+        const progressUi = {};
+        const checkBoxes = { items: [], attachments: [], notes: [] };
+
+        const tabsBar = element("div", "siyuan-plugin-zotero-notes__resource-tabs");
+        tabsBar.setAttribute("role", "tablist");
+        tabDefs.forEach(([id, key]) => {
+            const button = makeButton("siyuan-plugin-zotero-notes__resource-tab", "");
+            button.dataset.resourceTab = id;
+            button.setAttribute("role", "tab");
+            button.setAttribute("aria-selected", String(id === state.tab));
+            button.dataset.active = String(id === state.tab);
+            button.append(element("span", "siyuan-plugin-zotero-notes__resource-tab-label", this.t(key)));
+            const count = element("span", "siyuan-plugin-zotero-notes__resource-count", "0");
+            button.append(count);
+            button.addEventListener("click", () => switchTab(id));
+            tabButtons[id] = button;
+            tabCounts[id] = count;
+            tabsBar.append(button);
+        });
+        root.append(tabsBar);
+
+        const panelHost = element("div", "siyuan-plugin-zotero-notes__resource-panels");
+        root.append(panelHost);
+
+        const makePanel = (id) => {
+            const panel = element("div", "siyuan-plugin-zotero-notes__resource-panel");
+            panel.dataset.resourcePanel = id;
+            panel.setAttribute("role", "tabpanel");
+            panel.hidden = id !== state.tab;
+            panels[id] = panel;
+            panelHost.append(panel);
+            return panel;
+        };
+        const makeSelectionBar = (panel, id) => {
+            const bar = element("div", "siyuan-plugin-zotero-notes__resource-selection");
+            const selectAll = makeButton("b3-button b3-button--outline siyuan-plugin-zotero-notes__resource-small", this.t("resourceSelectAll"));
+            selectAll.dataset.resourceSelectAll = id;
+            selectAll.addEventListener("click", () => {
+                if (state.busy) return;
+                visibleRowsFor(id).forEach((entry) => state.selection[id].add(entry.key));
+                renderTab(id);
+                applyBusy();
+            });
+            const clear = makeButton("b3-button b3-button--outline siyuan-plugin-zotero-notes__resource-small", this.t("resourceSelectClear"));
+            clear.dataset.resourceSelectClear = id;
+            clear.disabled = true;
+            clear.addEventListener("click", () => {
+                if (state.busy) return;
+                state.selection[id].clear();
+                renderTab(id);
+                applyBusy();
+            });
+            const selected = element("span", "siyuan-plugin-zotero-notes__resource-selected", this.t("resourceSelected") + " 0");
+            selected.dataset.resourceSelected = id;
+            bar.append(selectAll, clear, selected);
+            selectAllButtons[id] = selectAll;
+            clearButtons[id] = clear;
+            selectedLabels[id] = selected;
+            panel.append(bar);
+        };
+        const makeList = (panel, id) => {
+            const list = element("div", "siyuan-plugin-zotero-notes__resource-list");
+            list.dataset.resourceList = id;
+            list.setAttribute("role", "list");
+            lists[id] = list;
+            panel.append(list);
+        };
+        const makeProgress = (panel, id) => {
+            const wrap = element("div", "siyuan-plugin-zotero-notes__resource-progress");
+            wrap.dataset.resourceProgress = id;
+            wrap.hidden = true;
+            const track = element("div", "siyuan-plugin-zotero-notes__resource-progress-track");
+            const fill = element("div", "siyuan-plugin-zotero-notes__resource-progress-fill");
+            track.append(fill);
+            const text = element("div", "siyuan-plugin-zotero-notes__resource-progress-text", "");
+            const summary = element("div", "siyuan-plugin-zotero-notes__resource-summary", "");
+            wrap.append(track, text, summary);
+            panel.append(wrap);
+            progressUi[id] = { wrap, fill, text, summary };
+        };
+        const makeActionBar = (panel, id, defs) => {
+            const bar = element("div", "siyuan-plugin-zotero-notes__resource-actions");
+            bar.dataset.resourceActions = id;
+            defs.forEach((def) => {
+                const className = "b3-button b3-button--outline siyuan-plugin-zotero-notes__resource-action" + (def.className ? " " + def.className : "");
+                const button = makeButton(className, this.t(def.labelKey));
+                button.dataset.resourceAction = def.action;
+                button.disabled = true;
+                bar.append(button);
+                actionButtons[id].push(button);
+            });
+            panel.append(bar);
+        };
+
+        // 条目面板：搜索 + 阅读状态筛选 + 批量选择 + 列表 + 批量操作 + 导入进度。
+        const itemsPanel = makePanel("items");
+        const filters = element("div", "siyuan-plugin-zotero-notes__resource-filters");
+        const search = document.createElement("input");
+        search.type = "search";
+        search.className = "b3-text-field siyuan-plugin-zotero-notes__resource-search";
+        search.placeholder = this.t("search");
+        search.setAttribute("aria-label", this.t("search"));
+        search.value = "";
+        search.addEventListener("input", () => {
+            state.query = search.value || "";
+            if (state.closed) return;
+            renderTab("items");
+            applyBusy();
+        });
+        const filter = document.createElement("select");
+        filter.className = "b3-select siyuan-plugin-zotero-notes__resource-filter";
+        filter.setAttribute("aria-label", this.t("readFilter"));
+        [["all", "readFilterAll"], ...READ_STATUSES.map((status) => [status, READ_STATUS_LABEL_KEYS[status]]), ["unset", "readStatusUnset"]]
+            .forEach(([value, key]) => {
+                const option = document.createElement("option");
+                option.value = value;
+                option.textContent = this.t(key);
+                filter.append(option);
+            });
+        filter.value = state.filter;
+        filter.addEventListener("change", () => {
+            state.filter = filter.value || "all";
+            if (state.closed) return;
+            renderTab("items");
+            applyBusy();
+        });
+        filters.append(search, filter);
+        itemsPanel.append(filters);
+        makeSelectionBar(itemsPanel, "items");
+        makeList(itemsPanel, "items");
+        makeProgress(itemsPanel, "items");
+        makeActionBar(itemsPanel, "items", [
+            { action: "import", labelKey: "importAttachments" },
+            { action: "openHome", labelKey: "openHome" },
+            { action: "openNote", labelKey: "openNote" },
+            { action: "refresh", labelKey: "refreshMetadata" },
+            { action: "setRead", labelKey: "setReadState" },
+            { action: "delete", labelKey: "deleteItem", className: "siyuan-plugin-zotero-notes__resource-action--danger" }
+        ]);
+
+        // 附件面板：Zotero 附件与导入思源状态 + 批量导入。
+        const attachmentsPanel = makePanel("attachments");
+        makeSelectionBar(attachmentsPanel, "attachments");
+        makeList(attachmentsPanel, "attachments");
+        makeProgress(attachmentsPanel, "attachments");
+        makeActionBar(attachmentsPanel, "attachments", [
+            { action: "import", labelKey: "importAttachments" }
+        ]);
+
+        // 笔记面板：思源里的论文首页与笔记页 + 批量打开。
+        const notesPanel = makePanel("notes");
+        makeSelectionBar(notesPanel, "notes");
+        makeList(notesPanel, "notes");
+        makeActionBar(notesPanel, "notes", [
+            { action: "openHome", labelKey: "openHome" },
+            { action: "openNote", labelKey: "openNote" }
+        ]);
+
+        const footer = element("div", "siyuan-plugin-zotero-notes__resource-footer");
+        const closeButton = makeButton("b3-button b3-button--cancel", this.t("resourceClose"));
+        closeButton.dataset.resourceClose = "true";
+        closeButton.addEventListener("click", () => dialog.destroy());
+        footer.append(closeButton);
+        root.append(footer);
+
+        const visibleRowsFor = (tab) => {
+            if (tab !== "items") return state.rows[tab] || [];
+            const query = state.query.trim().toLocaleLowerCase();
+            return state.rows.items.filter((item) => {
+                const status = this.readStateFor(item.key).status;
+                if (state.filter === "unset" && status) return false;
+                if (state.filter !== "all" && state.filter !== "unset" && status !== state.filter) return false;
+                return !query || this.matches(item, query);
+            });
+        };
+        const selectedEntries = (tab) => {
+            const keys = state.selection[tab];
+            return (state.rows[tab] || []).filter((entry) => keys.has(entry.key));
+        };
+        const makeCheck = (tab, key, label) => {
+            const box = document.createElement("input");
+            box.type = "checkbox";
+            box.className = "siyuan-plugin-zotero-notes__resource-check";
+            box.dataset.resourceCheck = tab;
+            box.dataset.key = key;
+            box.checked = state.selection[tab].has(key);
+            box.disabled = state.busy;
+            box.setAttribute("aria-label", label);
+            box.addEventListener("change", () => {
+                if (state.busy) { box.checked = state.selection[tab].has(key); return; }
+                if (box.checked) state.selection[tab].add(key);
+                else state.selection[tab].delete(key);
+                syncSelection();
+            });
+            return box;
+        };
+        const syncSelection = () => {
+            tabDefs.forEach(([id]) => {
+                const count = state.selection[id].size;
+                if (selectedLabels[id]) selectedLabels[id].textContent = this.t("resourceSelected") + " " + count;
+                if (clearButtons[id]) clearButtons[id].disabled = state.busy || count === 0;
+                if (selectAllButtons[id]) selectAllButtons[id].disabled = state.busy || visibleRowsFor(id).length === 0;
+                actionButtons[id].forEach((button) => { button.disabled = state.busy || count === 0; });
+            });
+        };
+        const applyBusy = () => {
+            search.disabled = state.busy;
+            filter.disabled = state.busy;
+            tabDefs.forEach(([id]) => checkBoxes[id].forEach((box) => { box.disabled = state.busy; }));
+            syncSelection();
+        };
+        const setBusy = (busy) => {
+            state.busy = busy;
+            if (!state.closed) applyBusy();
+        };
+        const renderTab = (tab) => {
+            const list = lists[tab];
+            if (!list) return;
+            list.replaceChildren();
+            checkBoxes[tab] = [];
+            if (tab === "items") {
+                const rows = visibleRowsFor("items");
+                if (!rows.length) {
+                    list.append(element("div", "siyuan-plugin-zotero-notes__resource-empty", this.t("resourceEmptyItems")));
+                    return;
+                }
+                rows.forEach((item) => {
+                    const row = element("div", "siyuan-plugin-zotero-notes__resource-row");
+                    row.setAttribute("role", "listitem");
+                    row.dataset.itemKey = item.key;
+                    const box = makeCheck("items", item.key, this.t("selectItem") + "：" + itemTitle(item));
+                    checkBoxes.items.push(box);
+                    const main = element("div", "siyuan-plugin-zotero-notes__resource-row-main");
+                    const title = element("div", "siyuan-plugin-zotero-notes__resource-row-title", itemTitle(item));
+                    title.title = itemTitle(item);
+                    const metaText = [this.formatAuthors(authorList(item), this.settings.authorLimit, this.t("etAl")), itemYear(item)].filter(Boolean).join(" · ") || item.key;
+                    main.append(title, element("div", "siyuan-plugin-zotero-notes__resource-row-meta", metaText));
+                    const readState = this.readStateFor(item.key);
+                    const status = element("div", "siyuan-plugin-zotero-notes__resource-row-status");
+                    const badge = element("span", "siyuan-plugin-zotero-notes__resource-badge", this.readStatusLabel(readState));
+                    badge.dataset.status = readState.status || "unset";
+                    const percentText = readState.progress === null || readState.progress === undefined ? "—" : readState.progress + "%";
+                    status.append(badge, element("span", "siyuan-plugin-zotero-notes__resource-percent", percentText));
+                    row.append(box, main, status);
+                    list.append(row);
+                });
+                return;
+            }
+            if (tab === "attachments") {
+                const rows = state.rows.attachments || [];
+                if (!rows.length) {
+                    list.append(element("div", "siyuan-plugin-zotero-notes__resource-empty", this.t("resourceEmptyAttachments")));
+                    return;
+                }
+                rows.forEach((entry) => {
+                    const row = element("div", "siyuan-plugin-zotero-notes__resource-row");
+                    row.setAttribute("role", "listitem");
+                    row.dataset.attachmentKey = entry.attachmentKey;
+                    row.dataset.itemKey = entry.itemKey;
+                    const box = makeCheck("attachments", entry.key, this.t("resourceTabAttachments") + "：" + entry.filename);
+                    checkBoxes.attachments.push(box);
+                    const main = element("div", "siyuan-plugin-zotero-notes__resource-row-main");
+                    const title = element("div", "siyuan-plugin-zotero-notes__resource-row-title", entry.filename);
+                    title.title = entry.filename;
+                    const metaText = [entry.itemTitle, entry.typeText].filter(Boolean).join(" · ");
+                    main.append(title, element("div", "siyuan-plugin-zotero-notes__resource-row-meta", metaText || entry.itemKey));
+                    const status = element("div", "siyuan-plugin-zotero-notes__resource-row-status");
+                    const badge = element("span", "siyuan-plugin-zotero-notes__resource-badge", entry.imported ? this.t("resourceImported") : (entry.isFile ? this.t("resourceNotImported") : this.t("resourceLinkOnly")));
+                    badge.dataset.state = entry.imported ? "imported" : (entry.isFile ? "pending" : "link");
+                    status.append(badge);
+                    if (entry.translated) {
+                        const translatedBadge = element("span", "siyuan-plugin-zotero-notes__resource-badge", this.t("resourceTranslated"));
+                        translatedBadge.dataset.state = "translated";
+                        status.append(translatedBadge);
+                    }
+                    row.append(box, main, status);
+                    list.append(row);
+                });
+                return;
+            }
+            const rows = state.rows.notes || [];
+            if (!rows.length) {
+                list.append(element("div", "siyuan-plugin-zotero-notes__resource-empty", this.t("resourceEmptyNotes")));
+                return;
+            }
+            rows.forEach((entry) => {
+                const row = element("div", "siyuan-plugin-zotero-notes__resource-row");
+                row.setAttribute("role", "listitem");
+                row.dataset.docId = entry.docId;
+                row.dataset.noteKind = entry.kind;
+                const kindLabel = entry.kind === "home" ? this.t("resourceNoteHome") : this.t("resourceNotePage");
+                const box = makeCheck("notes", entry.key, kindLabel + "：" + entry.title);
+                checkBoxes.notes.push(box);
+                const main = element("div", "siyuan-plugin-zotero-notes__resource-row-main");
+                const title = element("div", "siyuan-plugin-zotero-notes__resource-row-title", entry.title);
+                title.title = entry.title;
+                const metaText = [kindLabel, entry.deleted ? this.t("resourceDeletedItem") : "", entry.itemKey].filter(Boolean).join(" · ");
+                main.append(title, element("div", "siyuan-plugin-zotero-notes__resource-row-meta", metaText));
+                const status = element("div", "siyuan-plugin-zotero-notes__resource-row-status");
+                const badge = element("span", "siyuan-plugin-zotero-notes__resource-badge", kindLabel);
+                badge.dataset.kind = entry.kind;
+                if (entry.deleted) badge.dataset.deleted = "true";
+                status.append(badge);
+                row.append(box, main, status);
+                list.append(row);
+            });
+        };
+        const renderAll = () => {
+            if (state.closed) return;
+            tabDefs.forEach(([id]) => {
+                if (tabCounts[id]) tabCounts[id].textContent = String((state.rows[id] || []).length);
+                const scrollTop = lists[id] ? lists[id].scrollTop : 0;
+                renderTab(id);
+                if (lists[id]) lists[id].scrollTop = scrollTop || 0;
+            });
+            applyBusy();
+        };
+        const loadRows = async () => {
+            if (state.closed) return;
+            const items = Array.isArray(this.library?.items) ? this.library.items.slice() : [];
+            let attachments = [];
+            try {
+                attachments = await this.resourceAttachmentRows();
+            } catch (error) {
+                if (error?.name === "AbortError") throw error;
+                attachments = [];
+            }
+            if (state.closed) return;
+            const notes = this.resourceNoteRows();
+            state.rows = { items, attachments, notes };
+            tabDefs.forEach(([id]) => {
+                const valid = new Set((state.rows[id] || []).map((entry) => entry.key));
+                state.selection[id] = new Set([...state.selection[id]].filter((key) => valid.has(key)));
+            });
+            renderAll();
+        };
+        const switchTab = (id) => {
+            if (!panels[id]) return;
+            state.tab = id;
+            tabDefs.forEach(([tabId]) => {
+                if (panels[tabId]) panels[tabId].hidden = tabId !== id;
+                const button = tabButtons[tabId];
+                if (button) {
+                    const active = tabId === id;
+                    button.setAttribute("aria-selected", String(active));
+                    button.dataset.active = String(active);
+                }
+            });
+        };
+        const updateSummary = (progress, totals) => {
+            if (!progress?.summary) return;
+            progress.summary.textContent = this.t("resourceImportSuccess") + " " + totals.success + " · " + this.t("resourceImportSkipped") + " " + totals.skipped + " · " + this.t("resourceImportFailed") + " " + totals.failed;
+        };
+        // 新一轮批量操作开始时清掉上一条导入汇总，避免旧的成功/跳过/失败数字被误读为当前操作的结果。
+        const clearImportProgress = () => {
+            Object.values(progressUi).forEach((entry) => {
+                if (!entry) return;
+                if (entry.wrap) entry.wrap.hidden = true;
+                if (entry.fill) entry.fill.style.width = "0%";
+                if (entry.text) entry.text.textContent = "";
+                if (entry.summary) entry.summary.textContent = "";
+            });
+        };
+        const runImport = (tab) => {
+            if (state.busy) return;
+            const selected = selectedEntries(tab).slice();
+            if (!selected.length) return;
+            clearImportProgress();
+            setBusy(true);
+            const progress = progressUi[tab];
+            if (progress) {
+                progress.wrap.hidden = false;
+                progress.fill.style.width = "0%";
+                progress.text.textContent = this.t("resourceImportPreparing");
+                updateSummary(progress, { success: 0, skipped: 0, failed: 0 });
+            }
+            const run = async () => {
+                const tasks = [];
+                let extraSkipped = 0;
+                let extraFailed = 0;
+                if (tab === "items") {
+                    for (const item of selected) {
+                        let attachments = [];
+                        try {
+                            attachments = await this.itemFileAttachments(item);
+                        } catch (error) {
+                            if (error?.name === "AbortError") throw error;
+                            extraFailed += 1;
+                            continue;
+                        }
+                        if (!attachments.length) {
+                            extraSkipped += 1;
+                            continue;
+                        }
+                        attachments.forEach((attachment) => {
+                            tasks.push({
+                                item,
+                                attachment,
+                                label: cleanText(attachment?.data?.filename || attachment?.data?.title) || attachment?.key || ""
+                            });
+                        });
+                    }
+                } else {
+                    for (const entry of selected) {
+                        if (!entry.isFile) {
+                            extraSkipped += 1;
+                            continue;
+                        }
+                        const item = state.rows.items.find((candidate) => candidate.key === entry.itemKey);
+                        if (!item) {
+                            extraFailed += 1;
+                            continue;
+                        }
+                        tasks.push({ item, attachment: entry.attachment, label: entry.filename });
+                    }
+                }
+                updateSummary(progress, { success: 0, skipped: extraSkipped, failed: extraFailed });
+                const summary = await this.runResourceImportTasks(tasks, (step) => {
+                    if (step.total > 0) {
+                        if (progress) {
+                            progress.text.textContent = this.t("resourceImportProgress").replace("{current}", String(step.current)).replace("{total}", String(step.total)).replace("{name}", step.label || "");
+                            progress.fill.style.width = Math.round((step.current / step.total) * 100) + "%";
+                        }
+                    }
+                    updateSummary(progress, { success: step.success, skipped: extraSkipped + step.skipped, failed: extraFailed + step.failed });
+                });
+                const totals = { success: summary.success, skipped: extraSkipped + summary.skipped, failed: extraFailed + summary.failed };
+                if (progress) {
+                    progress.fill.style.width = "100%";
+                    progress.text.textContent = this.t("resourceImportDone");
+                    updateSummary(progress, totals);
+                }
+                this.notify(this.t("resourceImportDone") + "：" + this.t("resourceImportSuccess") + " " + totals.success + " · " + this.t("resourceImportSkipped") + " " + totals.skipped + " · " + this.t("resourceImportFailed") + " " + totals.failed, 5000);
+                return totals;
+            };
+            this.enqueueStrict(run).then(async () => {
+                state.busy = false;
+                if (state.closed) return;
+                await loadRows();
+                applyBusy();
+            }).catch((error) => {
+                state.busy = false;
+                if (state.closed) return;
+                if (progress?.text) progress.text.textContent = this.t("resourceImportFailed") + "：" + errorMessage(error);
+                applyBusy();
+                this.reportFailure(error);
+            });
+        };
+        const runOpen = (tab, target) => {
+            if (state.busy) return;
+            const selected = selectedEntries(tab).slice();
+            if (!selected.length) return;
+            clearImportProgress();
+            setBusy(true);
+            const run = async () => {
+                let failed = 0;
+                const seen = new Set();
+                if (tab === "notes") {
+                    for (const entry of selected) {
+                        const key = entry.bindingKey || entry.key;
+                        if (seen.has(key)) continue;
+                        seen.add(key);
+                        try {
+                            if (entry.item) {
+                                await this.createOrOpen(entry.item, { openTarget: target });
+                            } else {
+                                const docId = target === "note" ? entry.noteDocId : entry.homeDocId;
+                                if (!docId) {
+                                    failed += 1;
+                                    continue;
+                                }
+                                await openTab({ app: this.app, doc: { id: docId } });
+                            }
+                        } catch (error) {
+                            if (error?.name === "AbortError") throw error;
+                            failed += 1;
+                        }
+                    }
+                } else {
+                    for (const item of selected) {
+                        try {
+                            await this.createOrOpen(item, { openTarget: target });
+                        } catch (error) {
+                            if (error?.name === "AbortError") throw error;
+                            failed += 1;
+                        }
+                    }
+                }
+                if (failed) this.notify(this.t("resourceOpenFailed").replace("{count}", String(failed)), 4000);
+                return { status: failed ? "failed" : "opened" };
+            };
+            this.enqueueStrict(run).then(async () => {
+                state.busy = false;
+                if (state.closed) return;
+                await loadRows();
+                applyBusy();
+            }).catch((error) => {
+                state.busy = false;
+                if (!state.closed) applyBusy();
+                this.reportFailure(error);
+            });
+        };
+        const runRefresh = () => {
+            if (state.busy) return;
+            const selected = selectedEntries("items").slice();
+            if (!selected.length) return;
+            clearImportProgress();
+            setBusy(true);
+            const run = async () => {
+                let success = 0;
+                let skipped = 0;
+                let failed = 0;
+                for (const item of selected) {
+                    try {
+                        const result = await this.refreshMetadata(item, { notify: false });
+                        if (result?.status === "refreshed") success += 1;
+                        else if (result?.status === "failed") failed += 1;
+                        else skipped += 1;
+                    } catch (error) {
+                        if (error?.name === "AbortError") throw error;
+                        failed += 1;
+                    }
+                }
+                this.notify(this.t("resourceRefreshSummary").replace("{success}", String(success)).replace("{skipped}", String(skipped)).replace("{failed}", String(failed)), 4000);
+                return { success, skipped, failed };
+            };
+            this.enqueueStrict(run).then(async () => {
+                state.busy = false;
+                if (state.closed) return;
+                await loadRows();
+                applyBusy();
+            }).catch((error) => {
+                state.busy = false;
+                if (!state.closed) applyBusy();
+                this.reportFailure(error);
+            });
+        };
+        const runSetRead = () => {
+            if (state.busy) return;
+            const selected = selectedEntries("items");
+            if (!selected.length) return;
+            clearImportProgress();
+            this.openReadingStateDialog(selected.map((item) => item.key), {
+                onSaved: () => {
+                    if (!state.closed) loadRows().catch(() => {});
+                }
+            });
+        };
+        const runDelete = () => {
+            if (state.busy) return;
+            const selected = selectedEntries("items");
+            if (!selected.length) return;
+            clearImportProgress();
+            this.openDeleteItemDialog(selected, {
+                onDeleted: () => {
+                    if (!state.closed) loadRows().catch(() => {});
+                }
+            });
+        };
+
+        actionButtons.items.forEach((button) => {
+            button.addEventListener("click", () => {
+                if (state.busy) return;
+                const action = button.dataset.resourceAction;
+                if (action === "import") runImport("items");
+                else if (action === "openHome") runOpen("items", "home");
+                else if (action === "openNote") runOpen("items", "note");
+                else if (action === "refresh") runRefresh();
+                else if (action === "setRead") runSetRead();
+                else if (action === "delete") runDelete();
+            });
+        });
+        actionButtons.attachments.forEach((button) => {
+            button.addEventListener("click", () => {
+                if (!state.busy && button.dataset.resourceAction === "import") runImport("attachments");
+            });
+        });
+        actionButtons.notes.forEach((button) => {
+            button.addEventListener("click", () => {
+                if (state.busy) return;
+                const action = button.dataset.resourceAction;
+                if (action === "openHome") runOpen("notes", "home");
+                else if (action === "openNote") runOpen("notes", "note");
+            });
+        });
+
+        renderAll();
+        loadRows().catch((error) => {
+            if (!state.closed) this.reportFailure(error);
+        });
+        return dialog;
+    }
+
+    async documentSuperblockId(docId) {
+        try {
+            const blocks = await this.request("/api/block/getChildBlocks", { id: docId });
+            if (Array.isArray(blocks)) {
+                const superblock = blocks.find((block) => cleanText(block?.type) === "s");
+                if (superblock?.id) return superblock.id;
+            }
+        } catch {}
+        return "";
+    }
+
+    async homepageBlockId(docId) {
+        try {
+            const id = String(docId || "").replace(/'/g, "''");
+            const rows = await this.request("/api/query/sql", {
+                stmt: `SELECT a.block_id FROM attributes a JOIN blocks b ON a.block_id = b.id WHERE a.name = '${ATTR_HOME}' AND b.root_id = '${id}' LIMIT 1`
+            });
+            if (rows?.[0]?.block_id) return rows[0].block_id;
+        } catch {}
+        // SQL 索引可能刚写入还未更新：直接查文档顶层子块及其属性，避免刚写完就被当成旧文档重复插入。
+        try {
+            const blocks = await this.request("/api/block/getChildBlocks", { id: docId });
+            for (const block of Array.isArray(blocks) ? blocks : []) {
+                if (!block?.id) continue;
+                try {
+                    const attrs = await this.request("/api/attr/getBlockAttrs", { id: block.id });
+                    if (attrs?.[ATTR_HOME] === "true") return block.id;
+                } catch {}
+            }
+        } catch {}
+        return "";
+    }
+    blockIdFromTransaction(result) {
+        const list = Array.isArray(result) ? result : [result];
+        for (const entry of list) {
+            const operations = entry?.doOperations || entry?.operations || [];
+            for (const operation of operations) {
+                if (operation?.action === "insert" && operation.id) return operation.id;
+            }
+        }
+        return "";
+    }
+
+    async exportDocumentMarkdown(docId) {
+        try {
+            const result = await this.request("/api/export/exportMdContent", { id: docId });
+            const content = typeof result === "string" ? result : (result?.content ?? result?.md ?? "");
+            return String(content || "");
+        } catch {
+            return "";
+        }
+    }
+
+    async legacyHomepageOnly(docId, item) {
+        try {
+            const blocks = await this.request("/api/block/getChildBlocks", { id: docId });
+            if (Array.isArray(blocks) && blocks.length) return isLegacyHomepageBlocks(blocks, item);
+        } catch {}
+        return null;
+    }
+
+    async writeHomepage(item, binding, markdown) {
+        const docId = binding.parentDocId;
+        if (!docId) return { mode: "skipped", blockId: "", markdown };
+        const wrapped = homeManagedMarkdown(markdown);
+        const existingBlockId = await this.homepageBlockId(docId);
+        if (existingBlockId) {
+            await this.request("/api/block/updateBlock", { dataType: "markdown", data: wrapped, id: existingBlockId });
+            await this.request("/api/attr/setBlockAttrs", { id: existingBlockId, attrs: { [ATTR_HOME]: "true" } });
+            return { mode: "updated", blockId: existingBlockId, markdown };
+        }
+        const existing = await this.exportDocumentMarkdown(docId);
+        if (existing.trim()) {
+            // 优先按块结构判断：旧首页即使 Zotero 元数据已变化（新增标签/附件/改作者），
+            // 只要正文结构仍是旧版插件生成的几段，就整篇迁移；有用户新增块则退回保留原文。
+            let legacyOnly = await this.legacyHomepageOnly(docId, item);
+            if (legacyOnly === null) {
+                const legacy = await this.metadataMarkdown(item, binding.noteDocId);
+                legacyOnly = normalizeDocMarkdown(existing) === normalizeDocMarkdown(legacy);
+            }
+            if (legacyOnly) {
+                // 老文档内容完全由旧版元数据生成：整篇替换为受管首页，不会丢用户内容。
+                await this.request("/api/block/updateBlock", { dataType: "markdown", data: wrapped, id: docId });
+                let blockId = await this.homepageBlockId(docId);
+                if (!blockId) blockId = await this.documentSuperblockId(docId);
+                if (blockId) await this.request("/api/attr/setBlockAttrs", { id: blockId, attrs: { [ATTR_HOME]: "true" } });
+                return { mode: "migrated", blockId, markdown };
+            }
+            // 老文档里还有旧元数据之外的内容：保留原文，把受管首页放在最前面。
+            const prepended = await this.request("/api/block/prependBlock", { dataType: "markdown", data: wrapped, parentID: docId });
+            let blockId = this.blockIdFromTransaction(prepended);
+            if (!blockId) blockId = await this.homepageBlockId(docId);
+            if (!blockId) blockId = await this.documentSuperblockId(docId);
+            if (blockId) await this.request("/api/attr/setBlockAttrs", { id: blockId, attrs: { [ATTR_HOME]: "true" } });
+            return { mode: "prepended", blockId, markdown };
+        }
+        // 空文档（新建/重建）：直接用 updateBlock 写入文档根，再把受管区块标上属性。
+        await this.request("/api/block/updateBlock", { dataType: "markdown", data: wrapped, id: docId });
+        let blockId = await this.homepageBlockId(docId);
+        if (!blockId) blockId = await this.documentSuperblockId(docId);
+        if (blockId) await this.request("/api/attr/setBlockAttrs", { id: blockId, attrs: { [ATTR_HOME]: "true" } });
+        return { mode: "created", blockId, markdown };
+    }
+
+    async fetchFreshItem(item) {
+        if (!item?.key || typeof this.zoteroRequest !== "function") return null;
+        const detail = await this.zoteroRequest(`${USER_PREFIX}/items/${item.key}`);
+        const raw = detail?.data?.data ? detail.data : null;
+        if (!raw?.data || raw.data.itemType === "attachment") return null;
+        let attachments = Array.isArray(item.attachments) ? item.attachments : [];
+        try {
+            const children = await this.zoteroRequest(`${USER_PREFIX}/items/${item.key}/children`);
+            if (Array.isArray(children?.data)) {
+                attachments = children.data.filter((child) => child?.data?.itemType === "attachment");
+            }
+        } catch (error) {
+            if (error?.name === "AbortError") throw error;
+        }
+        const fresh = { ...raw, attachments, stale: false };
+        const items = this.library?.items;
+        if (Array.isArray(items)) {
+            const index = items.findIndex((candidate) => candidate.key === fresh.key);
+            if (index >= 0) items[index] = { ...items[index], ...fresh };
+        }
+        return fresh;
+    }
+
+    async refreshHomepage(item, options = {}) {
+        if (!item?.key) return { status: "skipped" };
+        const binding = this.bindings?.[this.bindingKey(item.key)];
+        if (!binding?.parentDocId) return { status: "skipped" };
+        let target = item;
+        let fetchFailure = null;
+        if (options.fresh) {
+            try {
+                const fresh = await this.fetchFreshItem(item);
+                if (fresh) target = fresh;
+                else fetchFailure = new Error(this.t("itemUnavailable"));
+            } catch (error) {
+                if (error?.name === "AbortError") throw error;
+                fetchFailure = error;
+            }
+        }
+        const cached = Array.isArray(this.library?.items)
+            ? this.library.items.find((candidate) => candidate?.key === item.key) || null
+            : null;
+        if (options.fresh && fetchFailure && options.notify === true) {
+            // 手动刷新时 Zotero 不可达：明确报失败，不把缓存或空数据当成「已刷新」。
+            const message = `${this.t("refreshFailed")}：${errorMessage(fetchFailure)}`;
+            this.notify(message, FAILURE_MESSAGE_MS);
+            return { status: "failed", reason: "zotero-unreachable", error: errorMessage(fetchFailure) };
+        }
+        if (options.fresh) {
+            const targetHasData = !!target?.data && typeof target.data === "object" && Object.keys(target.data).length > 0;
+            // 自动刷新时若文库缓存没有该条目且从 Zotero 拉取失败，不能用空元数据重写受管首页。
+            if (!targetHasData && !cached) return { status: "skipped", reason: "item-unavailable" };
+            if (!targetHasData && cached) target = cached;
+        }
+        if (!options.skipProgressSync) {
+            try {
+                await this.syncReadingProgress(target.key, { item: target, serverID: binding.serverID, skipHomepageRefresh: true });
+            } catch {}
+        }
+        const markdown = await this.homepageMarkdown(target, binding.noteDocId);
+        const result = await this.writeHomepage(target, binding, markdown);
+        this.homepageRefreshedAt ||= new Map();
+        this.homepageRefreshedAt.set(binding.parentDocId, Date.now());
+        if (options.notify !== false) showMessage(this.t("metadataRefreshed"));
+        return { status: "refreshed", ...result };
+    }
+
+    homepageDocIdFromEvent(event) {
+        const detail = event?.detail || {};
+        return cleanText(
+            detail.protyle?.block?.rootID
+            || detail.protyle?.block?.id
+            || detail.block?.rootID
+            || detail.rootID
+            || ""
+        );
+    }
+
+    handleHomepageOpened(docId) {
+        const id = cleanText(docId);
+        if (!id || !this.bindings) return null;
+        const entry = Object.entries(this.bindings).find(([, candidate]) => candidate?.parentDocId === id || candidate?.noteDocId === id);
+        if (!entry) return null;
+        const [, binding] = entry;
+        if (!binding?.itemKey) return null;
+        if (binding.noteDocId === id && binding.parentDocId !== id) {
+            // 打开笔记页也触发进度同步；只更新状态属性与 Dock，不改写笔记正文。
+            const item = (this.library?.items || []).find((candidate) => candidate.key === binding.itemKey)
+                || { key: binding.itemKey, data: {} };
+            return Promise.resolve(this.syncReadingProgress(binding.itemKey, { item, serverID: binding.serverID })).catch(() => null);
+        }
+        const now = Date.now();
+        this.homepageRefreshedAt ||= new Map();
+        if (now - (this.homepageRefreshedAt.get(id) || 0) < 15000) return null;
+        this.homepageRefreshing ||= new Set();
+        if (this.homepageRefreshing.has(id)) return null;
+        this.homepageRefreshedAt.set(id, now);
+        this.homepageRefreshing.add(id);
+        const item = (this.library?.items || []).find((candidate) => candidate.key === binding.itemKey)
+            || { key: binding.itemKey, data: {} };
+        const run = async () => {
+            try {
+                return await this.refreshHomepage(item, { fresh: true, notify: false });
+            } finally {
+                this.homepageRefreshing.delete(id);
+            }
+        };
+        const promise = typeof this.enqueueStrict === "function" ? this.enqueueStrict(run) : run();
+        return promise.catch((error) => {
+            if (error?.name !== "AbortError") this.reportFailure?.(error);
+            return null;
+        });
+    }
+
+    registerHomepageEvents() {
+        this.homepageOpenHandler = (event) => {
+            try {
+                const docId = this.homepageDocIdFromEvent(event);
+                if (docId) this.handleHomepageOpened(docId);
+            } catch {}
+        };
+        this.eventBus.on("loaded-protyle-dynamic", this.homepageOpenHandler);
+        this.eventBus.on("loaded-protyle-static", this.homepageOpenHandler);
+    }
+
+    async prepareNoteSyncPreview(binding, item) {
         const exported = String(await this.request("/api/lute/copyStdMarkdown", { id: binding.noteDocId }) || "");
         const rawMarkdown = exported.replace(/^# Note(?:\r?\n){2}/, "");
-        const markdown = prepareNoteMarkdown(rawMarkdown);
+        const markdown = prepareNoteMarkdown(rawMarkdown, { stripTitle: item ? itemTitle(item) : "" });
         const converted = await this.request("/api/lute/md2html", { markdown, mode: "" });
         const sanitized = await this.sanitizeNoteHTML(converted?.html || "");
         return { rawMarkdown, markdown, convertedHTML: converted?.html || "", sanitized };
@@ -2568,7 +6645,7 @@ class ZoteroNotesPlugin extends Plugin {
         const binding = this.bindings[this.bindingKey(item.key)];
         if (!binding?.noteDocId) throw new Error(this.t("openParentFirst"));
         // 导出与转换放进队列串行执行；对话框本身不占用队列，否则用户确认期间其它操作全部卡住。
-        const { rawMarkdown, markdown, convertedHTML, sanitized } = await this.enqueueStrict(() => this.prepareNoteSyncPreview(binding));
+        const { rawMarkdown, markdown, convertedHTML, sanitized } = await this.enqueueStrict(() => this.prepareNoteSyncPreview(binding, item));
         return new Promise((resolve) => {
         let settled = false;
         const settle = (status) => {
@@ -2617,7 +6694,7 @@ class ZoteroNotesPlugin extends Plugin {
                 dialog.destroy();
                 showMessage(this.t("syncSuccess"));
             } catch (error) {
-                if (error.status === 412) showMessage(this.t("syncConflict"), 8000);
+                if (error.status === 412) this.notify(this.t("syncConflict"), FAILURE_MESSAGE_MS);
                 else this.reportFailure(error);
                 settle("failed");
             } finally {
@@ -2661,6 +6738,7 @@ class ZoteroNotesPlugin extends Plugin {
             binding.noteKey = noteKey;
             await this.saveBinding(binding);
         });
+        await this.recordActivity("note-synced");
     }
 
     async withWriteKey(operation) {
@@ -2753,14 +6831,15 @@ class ZoteroNotesPlugin extends Plugin {
     }
 
     renumberCitationMarkdown(markdown, entries) {
-        return String(markdown || "").replace(/\[([^\]\n]*)\]\((zotero:\/\/select\/library\/items\/[^)\s]+)\)/g, (match, label, url) => {
-            const keys = this.citationLinkKeys(url);
-            if (!keys.length) return match;
-            if (/[?&]bib=1\b/.test(url)) return match;
-            if (this.citationLinkForm(url) !== "numeric") return match;
+        return replaceCitationLinks(markdown, (link) => {
+            if (/[?&]bib=1\b/.test(link.href)) return null;
+            if (!this.citationCardEligible(link.href)) return null;
+            const keys = this.citationLinkKeys(link.href);
+            if (!keys.length) return null;
+            if (this.citationLinkForm(link.href) !== "numeric") return null;
             const citations = keys.map((key) => entries.find((entry) => entry.key === key));
-            if (citations.some((entry) => !entry || !entry.number)) return match;
-            return `[[${citations.map((entry) => entry.number).join(", ")}]](${url})`;
+            if (citations.some((entry) => !entry || !entry.number)) return null;
+            return `[[${citations.map((entry) => entry.number).join(", ")}]](${link.href})`;
         });
     }
 
@@ -3007,10 +7086,26 @@ class ZoteroNotesPlugin extends Plugin {
         return this.citationLink(keys, text, form);
     }
 
+    // 思源 3.8.12 把插入入口从 protyle.insert 挪到了 protyle.getInstance().insert，签名一致；
+    // 两个都探不到就明确报错，不要静默什么都不做。
+    insertAtCursor(editor, markdown, blockMode = true) {
+        const protyle = editor?.protyle;
+        if (typeof protyle?.insert === "function") {
+            protyle.insert(markdown, blockMode);
+            return "protyle";
+        }
+        const instance = typeof protyle?.getInstance === "function" ? protyle.getInstance() : null;
+        if (typeof instance?.insert === "function") {
+            instance.insert(markdown, blockMode);
+            return "instance";
+        }
+        throw new Error(this.t("insertUnavailable"));
+    }
+
     async insertCitations(items, options = {}) {
         const editor = getActiveEditor();
         const docId = editor?.protyle?.block?.rootID;
-        if (!docId) throw new Error("Please open a document before inserting citations.");
+        if (!docId) throw new Error(this.t("openDocumentFirst"));
         return this.withExclusiveLock(`${PLUGIN_NAME}:document:${docId}`, async () => {
             const form = options.form || this.settings.citationForm;
             const style = options.style || this.settings.citationStyle;
@@ -3023,7 +7118,7 @@ class ZoteroNotesPlugin extends Plugin {
                 attrs: { [ATTR_CITES]: JSON.stringify(merged), [ATTR_STYLE]: style }
             });
             try {
-                editor.protyle.insert(this.citationMarkdown(items, form, merged), true);
+                this.insertAtCursor(editor, this.citationMarkdown(items, form, merged), true);
             } catch (error) {
                 await this.request("/api/attr/setBlockAttrs", {
                     id: docId,
@@ -3033,6 +7128,16 @@ class ZoteroNotesPlugin extends Plugin {
             }
             await this.refreshBibliography(docId);
         });
+    }
+
+    // 选择器里点「插入」时解析选中的条目；一个都没选中（或选中的键已不在文库里）时给出提示，
+    // 而不是静默返回——原来点下去什么都不会发生，用户无从判断是没选还是选错了。
+    resolveCitationSelection(keys) {
+        const wanted = Array.isArray(keys) ? keys : [];
+        const items = wanted.map((key) => this.library.items.find((item) => item.key === key)).filter(Boolean);
+        const notified = items.length === 0;
+        if (notified) showMessage(this.t("selectCitationFirst"));
+        return { items, notified };
     }
 
     openCitationSelector() {
@@ -3071,8 +7176,7 @@ class ZoteroNotesPlugin extends Plugin {
         search.addEventListener("input", renderItems);
         renderItems();
         dialog.element.querySelector("[data-citation-insert]").addEventListener("click", () => {
-            const keys = Array.from(selected);
-            const items = keys.map((key) => this.library.items.find((item) => item.key === key)).filter(Boolean);
+            const { items } = this.resolveCitationSelection(Array.from(selected));
             if (!items.length) return;
             this.enqueue(async () => {
                 await this.insertCitations(items, { form: form.value, style: style.value });
@@ -3111,12 +7215,18 @@ class ZoteroNotesPlugin extends Plugin {
     async documentCitationSites(docId) {
         const exported = await this.request("/api/export/exportMdContent", { id: docId });
         const content = String(exported?.content || "");
-        const pattern = /\[([^\]\n]*)\]\((zotero:\/\/select\/library\/items\/[^)\s]+)\)/g;
         const sites = [];
-        let match;
-        while ((match = pattern.exec(content))) {
-            if (/[?&]bib=1\b/.test(match[2])) continue;
-            sites.push({ text: match[1], href: match[2], keys: this.citationLinkKeys(match[2]), form: this.citationLinkForm(match[2]) });
+        for (const link of findCitationLinks(content)) {
+            if (/[?&]bib=1\b/.test(link.href)) continue;
+            // 文件表里的「选中」链接指向附件、既没有引用参数也不是文库条目，不能算引用站点，
+            // 否则重算注册表时会把附件键写进去、文末出现「Missing Zotero item」。
+            if (!this.citationCardEligible(link.href)) continue;
+            sites.push({
+                text: unescapeCitationLabel(link.label),
+                href: link.href,
+                keys: this.citationLinkKeys(link.href),
+                form: this.citationLinkForm(link.href)
+            });
         }
         return sites;
     }
@@ -3133,14 +7243,15 @@ class ZoteroNotesPlugin extends Plugin {
     }
 
     rewriteCitationMarkdown(markdown, numbers) {
-        return String(markdown || "").replace(/\[([^\]\n]*)\]\((zotero:\/\/select\/library\/items\/[^)\s]+)\)/g, (match, text, href) => {
-            const keys = this.citationLinkKeys(href);
-            if (!keys.length) return match;
-            if (/[?&]bib=1\b/.test(href)) return match;
-            const form = this.citationLinkForm(href);
+        return replaceCitationLinks(markdown, (link) => {
+            if (/[?&]bib=1\b/.test(link.href)) return null;
+            if (!this.citationCardEligible(link.href)) return null;
+            const keys = this.citationLinkKeys(link.href);
+            if (!keys.length) return null;
+            const form = this.citationLinkForm(link.href);
             const label = this.citationLabel(keys, form, numbers);
-            if (!label) return match;
-            return this.citationLink(keys, label, form) || match;
+            if (!label) return null;
+            return this.citationLink(keys, label, form) || null;
         });
     }
 
@@ -3210,26 +7321,59 @@ class ZoteroNotesPlugin extends Plugin {
         const result = await this.request("/api/block/getBlockKramdown", { id: blockId });
         const kramdown = String(result?.kramdown || "");
         let changed = false;
-        const next = kramdown.replace(/\[([^\]\n]*)\]\((zotero:\/\/select\/library\/items\/[^)\s]+)\)/g, (match, text, href) => {
-            const keys = this.citationLinkKeys(href);
-            if (!keys.length || keys.join(",") !== anchor.keys.join(",")) return match;
-            if (/[?&]bib=1\b/.test(href)) return match;
-            const outcome = mutate({ keys, text, form: this.citationLinkForm(href) });
-            if (!outcome) return match;
+        const next = replaceCitationLinks(kramdown, (link) => {
+            const keys = this.citationLinkKeys(link.href);
+            if (!keys.length || keys.join(",") !== anchor.keys.join(",")) return null;
+            if (/[?&]bib=1\b/.test(link.href)) return null;
+            const outcome = mutate({ keys, text: unescapeCitationLabel(link.label), form: this.citationLinkForm(link.href) });
+            if (!outcome) return null;
             changed = true;
             if (outcome.remove) return "";
-            return this.citationLink(outcome.keys, outcome.text, outcome.form) || match;
+            return this.citationLink(outcome.keys, outcome.text, outcome.form) || null;
         });
         if (!changed) return false;
-        this.pushCitationUndo(anchor.docId, [{ id: blockId, kramdown }], "修改引用");
+        const snapshot = await this.captureCitationSnapshot(anchor.docId, blockId);
+        this.pushCitationUndo(anchor.docId, [{ id: blockId, kramdown }], "修改引用", snapshot);
         await this.request("/api/block/updateBlock", { dataType: "markdown", data: this.stripBlockAttributes(next), id: blockId });
         return true;
     }
 
-    pushCitationUndo(docId, blocks, label) {
+    // 撤销要能回滚整次操作改动的块：被改的引用块、文末文献表块，以及文档上的引用登记属性。
+    async captureCitationSnapshot(docId, editedBlockId = "") {
+        const snapshot = { attrs: null, bibBlock: null };
+        if (!docId) return snapshot;
+        try {
+            const attrs = await this.request("/api/attr/getBlockAttrs", { id: docId });
+            const source = attrs && typeof attrs === "object" ? attrs : {};
+            snapshot.attrs = {
+                [ATTR_CITES]: source[ATTR_CITES] ?? "",
+                [ATTR_STYLE]: source[ATTR_STYLE] ?? "",
+                [ATTR_BIBSNAP]: source[ATTR_BIBSNAP] ?? ""
+            };
+        } catch {}
+        try {
+            const rows = await this.request("/api/query/sql", {
+                stmt: `SELECT a.block_id FROM attributes a JOIN blocks b ON a.block_id = b.id WHERE a.name = '${ATTR_BIB}' AND b.root_id = '${sqlQuote(docId)}' LIMIT 1`
+            });
+            const bibId = rows?.[0]?.block_id;
+            if (bibId && bibId !== editedBlockId) {
+                const current = await this.request("/api/block/getBlockKramdown", { id: bibId });
+                snapshot.bibBlock = { id: bibId, kramdown: String(current?.kramdown || "") };
+            }
+        } catch {}
+        return snapshot;
+    }
+
+    pushCitationUndo(docId, blocks, label, snapshot = null) {
         if (!this.citationUndo) this.citationUndo = new Map();
         const stack = this.citationUndo.get(docId) || [];
-        stack.push({ ts: Date.now(), label: label || "引用操作", blocks: blocks || [] });
+        stack.push({
+            ts: Date.now(),
+            label: label || "引用操作",
+            blocks: blocks || [],
+            attrs: snapshot?.attrs || null,
+            bibBlock: snapshot?.bibBlock || null
+        });
         while (stack.length > 20) stack.shift();
         this.citationUndo.set(docId, stack);
     }
@@ -3256,10 +7400,25 @@ class ZoteroNotesPlugin extends Plugin {
         }
         const entry = stack.pop();
         let restored = 0;
-        for (const block of entry.blocks) {
+        for (const block of entry.blocks || []) {
             try {
                 await this.request("/api/block/updateBlock", { dataType: "markdown", data: block.kramdown, id: block.id });
                 restored++;
+            } catch (error) {
+                console.warn("Zotero citation undo failed", errorMessage(error));
+            }
+        }
+        if (entry.bibBlock?.id && !(entry.blocks || []).some((block) => block.id === entry.bibBlock.id)) {
+            try {
+                await this.request("/api/block/updateBlock", { dataType: "markdown", data: entry.bibBlock.kramdown, id: entry.bibBlock.id });
+                restored++;
+            } catch (error) {
+                console.warn("Zotero citation undo failed", errorMessage(error));
+            }
+        }
+        if (entry.attrs && typeof entry.attrs === "object" && Object.keys(entry.attrs).length && docId) {
+            try {
+                await this.request("/api/attr/setBlockAttrs", { id: docId, attrs: entry.attrs });
             } catch (error) {
                 console.warn("Zotero citation undo failed", errorMessage(error));
             }
@@ -3292,6 +7451,285 @@ class ZoteroNotesPlugin extends Plugin {
         if (!anchor || !anchor.keys.length) return null;
         if (Date.now() - (anchor.at || 0) > 8000) return null;
         return anchor;
+    }
+
+    freshZoteroLink() {
+        const link = this.zoteroLinkContext;
+        if (!link?.href) return null;
+        if (Date.now() - (link.at || 0) > 8000) return null;
+        return link;
+    }
+
+    captureZoteroLink(event) {
+        const href = this.zoteroLinkFromEvent(event);
+        this.zoteroLinkContext = href ? { href, at: Date.now() } : null;
+        if (href) this.appendZoteroLinkMenuItem();
+        return this.zoteroLinkContext;
+    }
+
+    // 右键链接时思源打开的是自带的链接菜单，不会触发插件监听的文档菜单事件；这里把入口补进已打开的菜单。
+    appendZoteroLinkMenuItem() {
+        const link = this.freshZoteroLink();
+        if (!link) return;
+        setTimeout(() => {
+            if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
+            const menu = [...document.querySelectorAll(".b3-menu")].find((el) => el.getBoundingClientRect().width > 0);
+            if (!menu) return;
+            const anchor = this.freshCitationAnchor();
+            if (anchor) anchor.docId = anchor.docId || getActiveEditor()?.protyle?.block?.rootID || "";
+            const entries = [{ icon: "iconZotero", label: this.t("openZoteroLink"), run: () => this.openZoteroUri(link.href) }];
+            if (anchor) {
+                entries.push(
+                    { icon: "iconEdit", label: `${this.t("editCitation")}…`, run: () => this.enqueue(() => this.editCitationAt(anchor)) },
+                    { icon: "iconFont", label: this.t("citationFormNumeric"), run: () => this.enqueue(() => this.setCitationFormAt(anchor, "numeric")) },
+                    { icon: "iconFont", label: this.t("citationFormAuthorDate"), run: () => this.enqueue(() => this.setCitationFormAt(anchor, "author-date")) },
+                    { icon: "iconFont", label: this.t("citationFormNarrative"), run: () => this.enqueue(() => this.setCitationFormAt(anchor, "narrative")) },
+                    { icon: "iconSettings", label: `${this.t("citationStyle")}…`, run: () => this.openCitationStyleDialog() },
+                    { icon: "iconDown", label: this.t("locateCitation"), run: () => this.enqueue(() => this.locateCitationInBibliography(anchor)) },
+                    { icon: "iconRefresh", label: this.t("refreshCitations"), run: () => this.enqueue(() => this.refreshDocumentCitations(anchor.docId)) }
+                );
+            }
+            this.appendHostMenuEntries(menu, entries);
+        }, 0);
+    }
+
+    // 宿主的链接菜单只在自己的菜单项处理函数里关闭（冒泡的点击不会让它关闭），
+    // 所以补进来的入口点完要自己把它关掉：菜单实例登记在 window.siyuan.menus 上，关闭接口是 remove()。
+    closeHostMenu(menuElement) {
+        const menus = typeof window !== "undefined" ? window.siyuan?.menus : null;
+        const list = Array.isArray(menus) ? menus : menus && typeof menus === "object" ? Object.values(menus) : [];
+        const target = list.find((candidate) => candidate?.element === menuElement || menuElement?.contains?.(candidate?.element));
+        if (!target) return false;
+        try {
+            target.remove?.();
+        } catch {}
+        return true;
+    }
+
+    zoteroLinkFromEvent(event) {
+        const node = event?.target?.closest?.('[data-href^="zotero://"], a[href^="zotero://"]');
+        if (!node) return "";
+        const href = node.getAttribute("data-href") || node.getAttribute("href") || "";
+        return href.startsWith("zotero://") ? href : "";
+    }
+
+    zoteroLinkType(href) {
+        const value = String(href || "");
+        if (!value.startsWith("zotero://")) return "";
+        if (/^zotero:\/\/select\//i.test(value)) return "citation";
+        if (/^zotero:\/\/open-pdf\//i.test(value)) return /[?&]annotation=/.test(value) ? "annotation" : "pdf";
+        return "other";
+    }
+
+    citationLinkBehavior() {
+        const value = this.settings?.citationLinkBehavior;
+        return CITATION_LINK_BEHAVIORS.includes(value) ? value : DEFAULT_SETTINGS.citationLinkBehavior;
+    }
+
+    // 只有真正的引用链接才出信息卡：正文引用带 zkeys/f 参数，文献表的 ↗ 链接指向文库条目；
+    // 标注区里指向附件的「选中」链接既没有引用参数、键也不在文库条目里，按显式跳转处理。
+    citationCardEligible(href) {
+        const value = String(href || "");
+        if (!/^zotero:\/\/select\//i.test(value)) return false;
+        if (/[?&](zkeys|f)=/.test(value)) return true;
+        const items = this.library?.items || [];
+        return this.citationLinkKeys(value).some((key) => items.some((item) => item.key === key));
+    }
+
+    pluginLinkFromEvent(event) {
+        const node = event?.target?.closest?.('[data-href^="zotero-notes://"], a[href^="zotero-notes://"]');
+        if (!node) return "";
+        const href = node.getAttribute("data-href") || node.getAttribute("href") || "";
+        return href.startsWith("zotero-notes://") ? href : "";
+    }
+
+    handlePluginLink(href) {
+        const match = /^zotero-notes:\/\/([a-z-]+)(?:\?(.*))?$/i.exec(String(href || ""));
+        if (!match) return false;
+        const command = match[1].toLowerCase();
+        const params = new URLSearchParams(match[2] || "");
+        if (command === "edit") {
+            const itemKey = params.get("item") || "";
+            const item = (this.library?.items || []).find((candidate) => candidate.key === itemKey);
+            if (!item) {
+                showMessage("没有找到对应的 Zotero 文献，请先刷新文库。");
+                return false;
+            }
+            const run = () => this.openItemEditDialog(item);
+            if (typeof this.runDetached === "function") this.runDetached(run);
+            else Promise.resolve().then(run).catch(() => {});
+            return true;
+        }
+        if (command === "refresh") {
+            const itemKey = params.get("item") || "";
+            const item = (this.library?.items || []).find((candidate) => candidate.key === itemKey);
+            if (!item) {
+                showMessage("没有找到对应的 Zotero 文献，请先刷新文库。");
+                return false;
+            }
+            const run = () => this.refreshHomepage(item, { fresh: true, notify: true });
+            if (typeof this.enqueueStrict === "function") this.enqueueStrict(run).catch((error) => this.reportFailure?.(error));
+            else Promise.resolve().then(run).catch(() => {});
+            return true;
+        }
+        return false;
+    }
+
+    handleZoteroLinkClick(event) {
+        if (typeof event?.button === "number" && event.button !== 0) return;
+        const pluginHref = this.pluginLinkFromEvent(event);
+        if (pluginHref) {
+            event.preventDefault();
+            event.stopPropagation();
+            this.handlePluginLink(pluginHref);
+            return;
+        }
+        const href = this.zoteroLinkFromEvent(event);
+        if (!href) return;
+        // 思源会把链接当成内部链接处理，zotero:// 必须由插件自己决定怎么响应。
+        event.preventDefault();
+        event.stopPropagation();
+        const type = this.zoteroLinkType(href);
+        // PDF 跳转、标注链接、未知 zotero:// 链接，以及标注区里指向附件的「选中」链接，都是显式跳转意图；
+        // 只有真正的引用链接才按设置处理。
+        if (type !== "citation" || event.ctrlKey || event.metaKey || !this.citationCardEligible(href)) {
+            this.openZoteroUri(href);
+            return;
+        }
+        const behavior = this.citationLinkBehavior();
+        if (behavior === "always") {
+            this.openZoteroUri(href);
+            return;
+        }
+        if (behavior === "ctrl") return;
+        this.toggleCitationCard(event, href);
+    }
+
+    toggleCitationCard(event, href) {
+        if (this.citationCard?.href === href) {
+            this.closeCitationCard();
+            return false;
+        }
+        this.closeCitationCard();
+        const anchor = this.citationContextAnchor(event) || {
+            href,
+            text: "",
+            keys: this.citationLinkKeys(href),
+            form: this.citationLinkForm(href),
+            blockId: "",
+            docId: "",
+            at: Date.now()
+        };
+        anchor.docId = anchor.docId || getActiveEditor()?.protyle?.block?.rootID || "";
+        const node = event?.target?.closest?.('[data-href^="zotero://"], a[href^="zotero://"]');
+        const item = this.library.items.find((candidate) => candidate.key === anchor.keys[0]);
+        const card = element("div", "siyuan-plugin-zotero-notes__citation-card");
+        card.setAttribute("role", "dialog");
+        card.append(element("div", "siyuan-plugin-zotero-notes__citation-card-title", item ? itemTitle(item) : (anchor.text || this.t("noTitle"))));
+        const meta = [item ? itemAuthors(item) : "", item ? itemYear(item) : "", item ? cleanText(item.data?.publicationTitle || item.data?.journalAbbreviation || "") : ""].filter(Boolean).join(" · ");
+        if (meta) card.append(element("div", "siyuan-plugin-zotero-notes__citation-card-meta", meta));
+        const actions = element("div", "siyuan-plugin-zotero-notes__citation-card-actions");
+        const open = element("button", "b3-button b3-button--outline", this.t("openInZotero"));
+        open.type = "button";
+        open.addEventListener("click", () => {
+            this.closeCitationCard();
+            this.openZoteroUri(href);
+        });
+        const edit = element("button", "b3-button b3-button--outline", this.t("editCitation"));
+        edit.type = "button";
+        edit.addEventListener("click", () => {
+            this.closeCitationCard();
+            this.enqueue(() => this.editCitationAt(anchor));
+        });
+        const locate = element("button", "b3-button b3-button--outline", this.t("locateCitation"));
+        locate.type = "button";
+        locate.addEventListener("click", () => {
+            this.closeCitationCard();
+            this.enqueue(() => this.locateCitationInBibliography(anchor));
+        });
+        actions.append(open, edit, locate);
+        card.append(actions);
+        document.body.append(card);
+        const onKey = (keyEvent) => {
+            if (keyEvent.key !== "Escape") return;
+            keyEvent.preventDefault();
+            this.closeCitationCard();
+        };
+        const onOutside = (clickEvent) => {
+            const target = clickEvent?.target;
+            if (card.contains?.(target) || node?.contains?.(target)) return;
+            this.closeCitationCard();
+        };
+        this.citationCard = {
+            href,
+            element: card,
+            cleanup: () => {
+                window.removeEventListener("keydown", onKey, true);
+                window.removeEventListener("click", onOutside, true);
+            }
+        };
+        window.addEventListener("keydown", onKey, true);
+        window.addEventListener("click", onOutside, true);
+        this.positionCitationCard(card, node);
+        return true;
+    }
+
+    positionCitationCard(card, node) {
+        const rect = node?.getBoundingClientRect?.();
+        const width = card.offsetWidth || 320;
+        const height = card.offsetHeight || 120;
+        const viewportWidth = window.innerWidth || 1280;
+        const viewportHeight = window.innerHeight || 800;
+        let left = rect ? rect.left : 24;
+        let top = rect ? rect.bottom + 6 : 24;
+        if (left + width > viewportWidth - 12) left = Math.max(12, viewportWidth - width - 12);
+        if (top + height > viewportHeight - 12) top = Math.max(12, (rect ? rect.top : 24) - height - 6);
+        card.style.left = `${Math.round(left)}px`;
+        card.style.top = `${Math.round(top)}px`;
+    }
+
+    closeCitationCard() {
+        const card = this.citationCard;
+        if (!card) return false;
+        card.cleanup?.();
+        card.element?.remove?.();
+        this.citationCard = null;
+        return true;
+    }
+
+    openZoteroUri(uri) {
+        if (!uri || !uri.startsWith("zotero://")) return false;
+        window.open(uri);
+        return true;
+    }
+
+    boundItemForDocument(docId) {
+        if (!docId) return null;
+        const entry = Object.entries(this.bindings).find(([, binding]) => binding.parentDocId === docId || binding.noteDocId === docId);
+        if (!entry) return null;
+        return this.library.items.find((candidate) => candidate.key === entry[1].itemKey) || null;
+    }
+
+    activeDocumentItem() {
+        return this.boundItemForDocument(getActiveEditor()?.protyle?.block?.rootID || "");
+    }
+
+    async openActiveDocumentPdf() {
+        const item = this.activeDocumentItem();
+        if (!item) {
+            showMessage(this.t("noBoundDocument"));
+            return { status: "aborted" };
+        }
+        return this.openItemPdf(item);
+    }
+
+    async openActiveDocumentAnnotations() {
+        const item = this.activeDocumentItem();
+        if (!item) {
+            showMessage(this.t("noBoundDocument"));
+            return { status: "aborted" };
+        }
+        return this.openAnnotationPicker(item);
     }
 
     async editCitationAt(anchor) {
@@ -3596,7 +8034,8 @@ class ZoteroNotesPlugin extends Plugin {
             node.id = nodeId;
             document.body.append(node);
         }
-        node.textContent = `翻译：运行 ${summary.running} · 完成 ${summary.completed} · 失败 ${summary.failed} · 取消 ${summary.cancelled}`;
+        const detail = cleanText(summary.detail);
+        node.textContent = `翻译：运行 ${summary.running} · 完成 ${summary.completed} · 失败 ${summary.failed} · 取消 ${summary.cancelled}${detail ? ` · ${detail}` : ""}`;
         node.dataset.failed = String(summary.failed > 0);
     }
 
@@ -3606,16 +8045,119 @@ class ZoteroNotesPlugin extends Plugin {
             const page = cleanText(data.pageLabel || data.annotationPageLabel) || (data.position?.pageIndex >= 0 ? String(data.position.pageIndex + 1) : "?");
             const text = cleanText(data.annotationText || data.text || data.annotationType);
             const comment = cleanText(data.annotationComment || data.comment);
-            const link = `zotero://open-pdf/library/items/${annotation.attachmentKey}?page=${encodeURIComponent(page)}&annotation=${annotation.key}`;
+            const link = this.annotationUri(annotation);
             return `- **第 ${markdownText(page)} 页：** ${markdownText(text)}\n  ${comment ? `批注：${markdownText(comment)}\n  ` : ""}[打开标注](${link})`;
         }).join("\n");
     }
 
+    isFileAttachment(attachment) {
+        const linkMode = attachment?.data?.linkMode;
+        // Zotero 的 open-pdf 只接受文件型附件；URL 型（imported_url / linked_url）没有文件，会被静默拒绝。
+        return !linkMode || linkMode === "imported_file" || linkMode === "linked_file";
+    }
+
+    pdfAttachments(item) {
+        return (item?.attachments || []).filter((attachment) => this.isFileAttachment(attachment)
+            && (attachment.data?.contentType === "application/pdf" || /\.pdf$/i.test(attachment.data?.filename || "")));
+    }
+
+    annotationUri(annotation) {
+        const data = annotation?.data || {};
+        // Zotero 的 open-pdf 把 page 当作页索引（pageIndex = page - 1）。本地 API 的标注数据没有 position，
+        // 所以只有在页标签是纯数字（通常就是物理页号）时才用它兜底，罗马数字等标签不写进 URI。
+        const index = data.position?.pageIndex;
+        const label = cleanText(data.pageLabel || data.annotationPageLabel);
+        const page = Number.isInteger(index) && index >= 0 ? String(index + 1) : (/^\d+$/.test(label) ? label : "");
+        const query = [];
+        if (page) query.push(`page=${encodeURIComponent(page)}`);
+        if (annotation?.key) query.push(`annotation=${annotation.key}`);
+        return `zotero://open-pdf/library/items/${annotation?.attachmentKey || ""}${query.length ? `?${query.join("&")}` : ""}`;
+    }
+
+    async openItemPdf(item) {
+        if (!item) throw new Error(this.t("noBoundDocument"));
+        let attachments = this.pdfAttachments(item);
+        if (!attachments.length) {
+            const result = await this.zoteroRequest(`${USER_PREFIX}/items/${item.key}/children`);
+            attachments = (result.data || []).filter((child) => child.data?.itemType === "attachment" && this.isFileAttachment(child)
+                && (child.data?.contentType === "application/pdf" || /\.pdf$/i.test(child.data?.filename || "")));
+        }
+        if (!attachments.length) {
+            showMessage(this.t("noPdfAttachment"));
+            return { status: "aborted" };
+        }
+        this.openZoteroUri(`zotero://open-pdf/library/items/${attachments[0].key}`);
+        return { status: "opened", attachmentKey: attachments[0].key };
+    }
+
+    async openAnnotationPicker(item) {
+        if (!item) {
+            showMessage(this.t("noBoundDocument"));
+            return { status: "aborted" };
+        }
+        const annotations = await this.fetchAnnotations(item);
+        if (!annotations.length) {
+            showMessage(this.t("noAnnotations"));
+            return { status: "aborted" };
+        }
+        return new Promise((resolve) => {
+            let settled = false;
+            const settle = (status) => {
+                if (settled) return;
+                settled = true;
+                resolve({ status });
+            };
+            const dialog = new Dialog({
+                title: this.t("annotationPickerTitle"),
+                content: `<div class="b3-dialog__content"><div class="siyuan-plugin-zotero-notes__annotation-list"></div></div><div class="b3-dialog__action"><button class="b3-button b3-button--cancel"></button><div class="fn__space"></div><button class="b3-button b3-button--text" data-annotation-pdf></button></div>`,
+                width: "640px",
+                height: "520px",
+                destroyCallback: () => settle("cancelled")
+            });
+            this.prepareDialog(dialog);
+            const list = dialog.element.querySelector(".siyuan-plugin-zotero-notes__annotation-list");
+            annotations.forEach((annotation) => {
+                const data = annotation.data || {};
+                const page = cleanText(data.pageLabel || data.annotationPageLabel) || (data.position?.pageIndex >= 0 ? String(data.position.pageIndex + 1) : "?");
+                const row = element("div", "siyuan-plugin-zotero-notes__annotation-row");
+                row.append(element("div", "siyuan-plugin-zotero-notes__annotation-text", `第 ${page} 页 · ${cleanText(data.annotationText || data.text || data.annotationType) || this.t("noTitle")}`));
+                const comment = cleanText(data.annotationComment || data.comment);
+                if (comment) row.append(element("div", "siyuan-plugin-zotero-notes__annotation-comment", comment));
+                const open = element("button", "b3-button b3-button--outline", this.t("openAnnotation"));
+                open.type = "button";
+                open.addEventListener("click", () => this.openZoteroUri(this.annotationUri(annotation)));
+                row.append(open);
+                list.append(row);
+            });
+            const cancel = dialog.element.querySelector(".b3-button--cancel");
+            const openPdf = dialog.element.querySelector("[data-annotation-pdf]");
+            cancel.textContent = this.t("cancel");
+            openPdf.textContent = this.t("openAttachmentPdf");
+            cancel.addEventListener("click", () => dialog.destroy());
+            openPdf.addEventListener("click", () => { this.openItemPdf(item).catch((error) => this.reportFailure(error)); });
+        });
+    }
+
     async fetchAnnotations(item) {
-        const attachments = (item.attachments || []).filter((attachment) => attachment.data?.contentType === "application/pdf");
+        // 本地 API 不支持 parentItem 过滤（会返回整个文库），必须按附件取子条目并限定 itemType=annotation。
+        const attachments = this.pdfAttachments(item);
         const groups = await Promise.all(attachments.map(async (attachment) => {
-            const result = await this.zoteroRequest(`${USER_PREFIX}/items?parentItem=${attachment.key}`);
-            return (result.data || []).filter((child) => child.data?.itemType === "annotation").map((annotation) => ({
+            const rows = [];
+            let start = 0;
+            for (let page = 0; page < 50; page += 1) {
+                const result = await this.zoteroRequest(`${USER_PREFIX}/items/${attachment.key}/children?itemType=annotation&start=${start}&limit=${PAGE_SIZE}`);
+                const data = Array.isArray(result.data) ? result.data : [];
+                rows.push(...data);
+                if (!data.length) break;
+                const total = Number(result.response?.headers?.get?.("Total-Results"));
+                if (Number.isFinite(total) && total > 0) {
+                    if (rows.length >= total) break;
+                } else if (data.length < PAGE_SIZE) {
+                    break;
+                }
+                start += PAGE_SIZE;
+            }
+            return rows.filter((child) => child.data?.itemType === "annotation").map((annotation) => ({
                 ...annotation,
                 attachmentKey: attachment.key
             }));
@@ -3646,6 +8188,259 @@ class ZoteroNotesPlugin extends Plugin {
             if (!blockId) throw new Error("Unable to locate annotation section");
             await this.request("/api/attr/setBlockAttrs", { id: blockId, attrs: { [ATTR_ANNOTATIONS]: "true" } });
             showMessage(`已导入 ${annotations.length} 条标注`);
+            await this.recordActivity("annotations-imported");
+        });
+    }
+
+    async itemFileAttachments(item) {
+        const seen = new Set();
+        const list = [];
+        const add = (attachment) => {
+            if (!attachment?.key || seen.has(attachment.key)) return;
+            if (attachment.data?.itemType && attachment.data.itemType !== "attachment") return;
+            if (!this.isFileAttachment(attachment)) return;
+            seen.add(attachment.key);
+            list.push(attachment);
+        };
+        if (item?.key) {
+            try {
+                const result = await this.zoteroRequest(`${USER_PREFIX}/items/${item.key}/children`);
+                const children = Array.isArray(result?.data) ? result.data : [];
+                children.forEach((child) => {
+                    if (child?.data?.itemType === "attachment") add(child);
+                });
+            } catch (error) {
+                if (error?.name === "AbortError") throw error;
+            }
+        }
+        (Array.isArray(item?.attachments) ? item.attachments : []).forEach(add);
+        return list;
+    }
+
+    async readZoteroAttachment(attachment, options = {}) {
+        const result = await this.zoteroRequest(`${USER_PREFIX}/items/${attachment.key}/file/view/url`, { signal: options.signal });
+        const raw = cleanText(result?.data);
+        if (!raw) throw new Error(`无法获取 Zotero 附件文件：${attachment.key}`);
+        const fs = this.nodeRequire("fs");
+        const path = this.nodeRequire("path");
+        let filePath;
+        if (/^file:\/\//i.test(raw)) {
+            try {
+                filePath = decodeURIComponent(new URL(raw).pathname).replace(/^\/+/, "");
+            } catch {
+                filePath = raw.replace(/^file:\/\//i, "");
+            }
+            if (!/^[A-Za-z]:\//.test(filePath) && /^file:\/\/\//i.test(raw)) filePath = `/${filePath}`.replace(/^\/\//, "/");
+        } else {
+            filePath = raw;
+        }
+        const filename = cleanText(attachment.data?.filename) || path.basename(filePath);
+        let bytes;
+        try {
+            bytes = new Uint8Array(fs.readFileSync(filePath));
+        } catch (error) {
+            throw new Error(`读取 Zotero 附件文件失败：${errorMessage(error)}`);
+        }
+        let modified = 0;
+        try { modified = Number(fs.statSync(filePath).mtimeMs) || 0; } catch {}
+        return { bytes, filename, modified };
+    }
+
+    attachmentLedgerKey(itemKey, attachmentKey, serverID = this.library?.serverID) {
+        return `${cleanText(serverID) || "unknown"}:${cleanText(itemKey) || "item"}:${cleanText(attachmentKey) || "attachment"}`;
+    }
+
+    async attachmentLedgerData() {
+        if (!this.attachmentLedger) {
+            let stored = null;
+            try {
+                stored = typeof this.loadData === "function" ? await this.loadData(ATTACHMENT_LEDGER_FILE) : null;
+            } catch {}
+            this.attachmentLedger = normalizeAttachmentLedger(stored);
+        }
+        return this.attachmentLedger;
+    }
+
+    async saveAttachmentLedger() {
+        const state = this.attachmentLedger || normalizeAttachmentLedger(null);
+        this.attachmentLedger = state;
+        await this.saveData(ATTACHMENT_LEDGER_FILE, state);
+    }
+
+    attachmentBytesHash(bytes) {
+        const crypto = this.nodeRequire("crypto");
+        return crypto.createHash("md5").update(bytes).digest("hex");
+    }
+
+    async siyuanAssetExists(assetPath, options = {}) {
+        const response = await fetch("/api/file/getFile", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ path: `/data/${assetPath}` }),
+            signal: options.signal || this.abortController?.signal
+        });
+        return response.status === 200;
+    }
+
+    async uploadSiyuanAsset(bytes, filename, directory, options = {}) {
+        const dir = normalizeAttachmentImportDir(directory);
+        const name = safeAttachmentFilename(filename, "attachment.pdf");
+        const form = new FormData();
+        const type = /\.pdf$/i.test(name) ? "application/pdf" : "application/octet-stream";
+        form.append("file[]", new Blob([bytes], { type }), name);
+        form.append("assetsDirPath", `${dir}/`);
+        const response = await fetch("/api/asset/upload", {
+            method: "POST",
+            body: form,
+            signal: options.signal || this.abortController?.signal
+        });
+        const text = await response.text();
+        let result = null;
+        try { result = text ? JSON.parse(text) : null; } catch {}
+        if (!response.ok || result?.code !== 0) {
+            throw new Error(cleanText(result?.msg) || `思源附件上传失败（HTTP ${response.status}）`);
+        }
+        const data = result.data || {};
+        const succMap = data.succMap && typeof data.succMap === "object" ? data.succMap : {};
+        let assetPath = cleanText(succMap[name]) || cleanText(Object.values(succMap)[0]);
+        if (!assetPath && Array.isArray(data.succFiles)) {
+            const matched = data.succFiles.find((entry) => entry?.name === name) || data.succFiles[0];
+            assetPath = cleanText(matched?.path);
+        }
+        assetPath = assetPath.replace(/\\/g, "/").replace(/^\/+/, "");
+        if (!assetPath || !/^assets\//.test(assetPath)) throw new Error("思源未返回可用的 assets 引用路径");
+        const assetDir = assetPath.split("/").slice(0, -1).join("/");
+        if (assetDir !== dir && !assetDir.startsWith(`${dir}/`)) throw new Error("思源返回的附件路径不在设置的导入目录内");
+        return { assetPath, filename: assetPath.split("/").pop() };
+    }
+
+    async deleteSiyuanAsset(assetPath, options = {}) {
+        if (!assetPath) return;
+        await this.request("/api/file/removeFile", { path: `/data/${assetPath}` }, { signal: options.signal });
+    }
+
+    attachmentImportResult(status, entry) {
+        return {
+            status,
+            attachmentKey: entry.attachmentKey,
+            itemKey: entry.itemKey,
+            assetPath: entry.assetPath,
+            reference: entry.assetPath,
+            markdown: attachmentMarkdownLink(entry.assetPath, entry.filename),
+            filename: entry.filename,
+            importedFilename: entry.importedFilename,
+            size: entry.size,
+            hash: entry.hash,
+            importedAt: entry.importedAt
+        };
+    }
+
+    async importAttachmentData(item, descriptor, options = {}) {
+        const itemKey = cleanText(item?.key);
+        const attachmentKey = cleanText(descriptor?.key);
+        if (!itemKey) throw new Error("缺少文献条目 key");
+        if (!attachmentKey) throw new Error("缺少附件 key");
+        if (options.signal?.aborted) throw translationAbortError();
+        const rawBytes = descriptor?.bytes;
+        const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes || []);
+        if (!bytes.byteLength) throw new Error("附件文件为空，无法导入思源");
+        const filename = safeAttachmentFilename(descriptor?.filename || `${attachmentKey}.pdf`, `${attachmentKey}.pdf`);
+        return this.withExclusiveLock(`${PLUGIN_NAME}:attachment-ledger`, async () => {
+            const ledger = await this.attachmentLedgerData();
+            const serverID = cleanText(this.library?.serverID);
+            const ledgerKey = this.attachmentLedgerKey(itemKey, attachmentKey, serverID);
+            const previous = ledger.entries[ledgerKey] || null;
+            const hash = this.attachmentBytesHash(bytes);
+            const baseDir = normalizeAttachmentImportDir(this.settings?.attachmentImportDir);
+            const directory = `${baseDir}/${safePathSegment(itemKey, "item")}`;
+            const unchanged = previous
+                && previous.hash === hash
+                && Number(previous.size) === bytes.byteLength
+                && String(previous.assetPath || "").startsWith(`${directory}/`);
+            if (unchanged && await this.siyuanAssetExists(previous.assetPath, options)) {
+                if (previous.filename !== filename || previous.itemKey !== itemKey || previous.serverID !== serverID) {
+                    const updated = { ...previous, filename, itemKey, serverID };
+                    ledger.entries[ledgerKey] = updated;
+                    await this.saveAttachmentLedger();
+                    return this.attachmentImportResult("unchanged", updated);
+                }
+                return this.attachmentImportResult("unchanged", previous);
+            }
+            const uploaded = await this.uploadSiyuanAsset(bytes, filename, directory, options);
+            if (previous?.assetPath && previous.assetPath !== uploaded.assetPath) {
+                try {
+                    await this.deleteSiyuanAsset(previous.assetPath, options);
+                } catch (error) {
+                    if (error?.name === "AbortError") throw error;
+                }
+            }
+            const entry = {
+                attachmentKey,
+                itemKey,
+                serverID,
+                assetPath: uploaded.assetPath,
+                filename,
+                importedFilename: uploaded.filename || uploaded.assetPath.split("/").pop(),
+                size: bytes.byteLength,
+                hash,
+                sourceModified: Number(descriptor?.modified) || 0,
+                importedAt: Date.now(),
+                translation: options.translation === true || previous?.translation === true
+            };
+            ledger.entries[ledgerKey] = entry;
+            await this.saveAttachmentLedger();
+            const status = !previous ? "imported" : (previous.hash === hash ? "restored" : "updated");
+            return this.attachmentImportResult(status, entry);
+        });
+    }
+
+    async importAttachmentToSiyuan(item, attachment, options = {}) {
+        const source = await this.readZoteroAttachment(attachment, options);
+        return this.importAttachmentData(item, {
+            key: attachment.key,
+            filename: source.filename || attachment.data?.filename || `${attachment.key}.pdf`,
+            bytes: source.bytes,
+            modified: source.modified
+        }, options);
+    }
+
+    async importTranslatedAttachment(item, translated, options = {}) {
+        const mode = translated?.mode === "dual" ? "dual" : "mono";
+        const attachmentKey = cleanText(options.attachmentKey || translated?.key) || `${cleanText(item?.key) || "item"}:translation:${mode}`;
+        return this.importAttachmentData(item, {
+            key: attachmentKey,
+            filename: translated?.filename || `${cleanText(item?.key) || "paper"}-${mode}.pdf`,
+            bytes: translated?.bytes,
+            modified: 0
+        }, { ...options, translation: true });
+    }
+
+    async importItemAttachments(item, options = {}) {
+        if (!item?.key) throw new Error(this.t("noBoundDocument"));
+        return this.withOperationLock(item.key, async () => {
+            const attachments = await this.itemFileAttachments(item);
+            if (!attachments.length) {
+                showMessage(this.t("noAttachmentsToImport"));
+                return { status: "aborted", imported: 0, skipped: 0, failed: 0, results: [] };
+            }
+            const results = [];
+            let failed = 0;
+            for (const attachment of attachments) {
+                if (options.signal?.aborted) throw translationAbortError();
+                try {
+                    results.push(await this.importAttachmentToSiyuan(item, attachment, options));
+                } catch (error) {
+                    if (error?.name === "AbortError") throw error;
+                    failed++;
+                    results.push({ status: "failed", attachmentKey: attachment.key, error: errorMessage(error) });
+                }
+            }
+            const imported = results.filter((result) => ["imported", "updated", "restored"].includes(result.status)).length;
+            const skipped = results.filter((result) => result.status === "unchanged").length;
+            const dir = normalizeAttachmentImportDir(this.settings?.attachmentImportDir);
+            showMessage(`导入附件到思源：新增或更新 ${imported}，未变化 ${skipped}${failed ? `，失败 ${failed}` : ""} → ${dir}`, 6000);
+            try { await this.recordActivity("attachments-imported"); } catch {}
+            return { status: imported || skipped ? "completed" : "failed", imported, skipped, failed, results };
         });
     }
 
@@ -4284,6 +9079,338 @@ class ZoteroNotesPlugin extends Plugin {
         });
     }
 
+    translationBackend() {
+        return this.settings?.translationBackend === "server" ? "server" : "cli";
+    }
+
+    httpRequest(urlString, options = {}) {
+        return new Promise((resolve, reject) => {
+            let url;
+            try {
+                url = new URL(urlString);
+            } catch {
+                reject(new Error(`翻译服务地址无效：${urlString}`));
+                return;
+            }
+            if (!/^https?:$/.test(url.protocol)) {
+                reject(new Error(`翻译服务地址必须是 http/https：${urlString}`));
+                return;
+            }
+            const httpModule = this.nodeRequire(url.protocol === "https:" ? "https" : "http");
+            const BufferCtor = this.nodeRequire("buffer").Buffer || globalThis.Buffer;
+            const signal = options.signal;
+            if (signal?.aborted) {
+                reject(translationAbortError());
+                return;
+            }
+            const headers = { ...(options.headers || {}) };
+            let body = null;
+            if (options.json !== undefined) {
+                body = BufferCtor.from(JSON.stringify(options.json), "utf8");
+                headers["Content-Type"] = "application/json";
+                headers["Content-Length"] = String(body.byteLength);
+            } else if (typeof options.body === "string") {
+                body = BufferCtor.from(options.body, "utf8");
+                headers["Content-Length"] = String(body.byteLength);
+            }
+            const timeout = Math.max(1, Number(options.timeout) || 30000);
+            let settled = false;
+            let request = null;
+            const cleanup = () => { signal?.removeEventListener?.("abort", onAbort); };
+            const finish = (fn, value) => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                fn(value);
+            };
+            const onAbort = () => {
+                try { request?.destroy(); } catch {}
+                finish(reject, translationAbortError());
+            };
+            try {
+                request = httpModule.request(url, {
+                    method: options.method || "GET",
+                    headers,
+                    timeout
+                }, (response) => {
+                    const chunks = [];
+                    response.on("data", (chunk) => chunks.push(BufferCtor.isBuffer(chunk) ? chunk : BufferCtor.from(chunk)));
+                    response.on("error", (error) => finish(reject, error));
+                    response.on("end", () => finish(resolve, {
+                        status: response.statusCode || 0,
+                        headers: response.headers || {},
+                        buffer: BufferCtor.concat(chunks)
+                    }));
+                });
+            } catch (error) {
+                finish(reject, error);
+                return;
+            }
+            signal?.addEventListener?.("abort", onAbort, { once: true });
+            request.on("timeout", () => {
+                const error = new Error(`翻译服务请求超时（${Math.round(timeout / 1000)} 秒）`);
+                error.code = "ETIMEDOUT";
+                request.destroy(error);
+            });
+            request.on("error", (error) => finish(reject, signal?.aborted ? translationAbortError() : error));
+            if (body) request.write(body);
+            request.end();
+        });
+    }
+
+    parseServerJson(response) {
+        try {
+            return JSON.parse(response.buffer.toString("utf8"));
+        } catch {
+            return null;
+        }
+    }
+
+    pdf2zhServerFailure(payload, fallback = "翻译失败") {
+        const result = payload?.result || {};
+        const code = cleanText(result.errorCode || payload?.errorCode);
+        const message = cleanText(result.userMessage || payload?.userMessage || payload?.message || payload?.error || result.message);
+        if (code && PDF2ZH_SERVER_ERROR_MESSAGES[code]) return new Error(PDF2ZH_SERVER_ERROR_MESSAGES[code]);
+        if (code) return new Error(`${fallback}（${code}）：${message || "未知错误"}`);
+        return new Error(message ? `${fallback}：${message}` : fallback);
+    }
+
+    pickPdf2zhServerFile(fileList, mode) {
+        const path = this.nodeRequire("path");
+        const names = (Array.isArray(fileList) ? fileList : []).map((entry) => {
+            if (typeof entry === "string") return entry;
+            return cleanText(entry?.name || entry?.fileName || entry?.filename || entry?.path);
+        }).filter(Boolean).map((name) => path.basename(name));
+        const matchers = mode === "dual"
+            ? [/\.LR_dual\.pdf$/i, /\.TB_dual\.pdf$/i, /_dual\.pdf$/i, /\.dual\.pdf$/i]
+            : [/\.mono\.pdf$/i];
+        for (const matcher of matchers) {
+            const hit = names.find((name) => matcher.test(name));
+            if (hit) return hit;
+        }
+        return names.find((name) => /\.pdf$/i.test(name)) || "";
+    }
+
+    delayWithAbort(ms, signal) {
+        return new Promise((resolve, reject) => {
+            if (signal?.aborted) {
+                reject(translationAbortError());
+                return;
+            }
+            const timer = setTimeout(() => {
+                cleanup();
+                resolve();
+            }, ms);
+            const onAbort = () => {
+                cleanup();
+                reject(translationAbortError());
+            };
+            const cleanup = () => {
+                clearTimeout(timer);
+                signal?.removeEventListener?.("abort", onAbort);
+            };
+            signal?.addEventListener?.("abort", onAbort, { once: true });
+        });
+    }
+
+    async cancelPdf2zhServerTask(baseUrl, taskId) {
+        if (!baseUrl || !taskId) return;
+        try {
+            await this.httpRequest(`${baseUrl}/api/task/cancel`, {
+                method: "POST",
+                json: { taskId },
+                timeout: 10000
+            });
+        } catch {}
+    }
+
+    pdf2zhServerExtraData(reasoningEffort = "") {
+        // 默认不发送 temperature（官方模型固定温度、不接受该参数），也不发送 reasoning_effort
+        // （与 Zotero PDF2zh 官方插件默认一致；部分模型强制思考，传 none 会报错）。
+        const extraData = {
+            openai_compatible_timeout: "300",
+            openai_compatible_send_temperature: false
+        };
+        const effort = cleanText(reasoningEffort).toLowerCase();
+        if (REASONING_EFFORTS.includes(effort)) {
+            extraData.openai_compatible_reasoning_effort = effort;
+            extraData.openai_compatible_send_reasoning_effort = true;
+        }
+        return extraData;
+    }
+
+    async runPdf2zhServer(options = {}) {
+        const mode = options.mode === "dual" ? "dual" : "mono";
+        const signal = options.signal;
+        const onProgress = typeof options.onProgress === "function" ? options.onProgress : () => {};
+        const baseUrl = (cleanText(this.settings.translationServerUrl) || DEFAULT_SETTINGS.translationServerUrl).replace(/\/+$/, "");
+        let parsedBase;
+        try {
+            parsedBase = new URL(baseUrl);
+        } catch {
+            throw new Error(`翻译服务地址无效：${baseUrl}`);
+        }
+        if (!/^https?:$/.test(parsedBase.protocol)) throw new Error(`翻译服务地址必须是 http/https：${baseUrl}`);
+        const engine = cleanText(this.settings.translationServerEngine) || DEFAULT_SETTINGS.translationServerEngine;
+        const service = cleanText(this.settings.translationServerService) || DEFAULT_SETTINGS.translationServerService;
+        const model = cleanText(this.settings.translationServerModel) || DEFAULT_SETTINGS.translationServerModel;
+        const rawReasoningEffort = cleanText(this.settings.translationServerReasoningEffort).toLowerCase();
+        const reasoningEffort = REASONING_EFFORTS.includes(rawReasoningEffort) ? rawReasoningEffort : "";
+        const apiUrl = cleanText(this.settings.translationServerApiUrl) || DEFAULT_SETTINGS.translationServerApiUrl;
+        const secretName = cleanText(this.settings.translationServerSecretName);
+        if (!secretName) throw new Error("未配置翻译服务密钥名称：请在插件设置 → 翻译中填写思源密钥库里的变量名。");
+        if (typeof this.getSecret !== "function") throw new Error("思源密钥接口不可用 / SiYuan secret API unavailable");
+        const apiKey = await this.getSecret(secretName);
+        if (typeof apiKey !== "string" || !apiKey.trim()) {
+            throw new Error(`思源密钥库中找不到密钥「${secretName}」：请在思源 设置 → 密钥和变量 中配置后再翻译。`);
+        }
+        if (signal?.aborted) throw translationAbortError();
+        const fs = this.nodeRequire("fs");
+        const path = this.nodeRequire("path");
+        const BufferCtor = this.nodeRequire("buffer").Buffer || globalThis.Buffer;
+        const pdfBytes = fs.readFileSync(options.input);
+        if (!pdfBytes || !pdfBytes.byteLength) throw new Error("PDF 原稿为空，无法翻译");
+
+        let healthResponse;
+        try {
+            healthResponse = await this.httpRequest(`${baseUrl}/health`, { method: "GET", signal, timeout: 10000 });
+        } catch (error) {
+            if (error?.name === "AbortError" || signal?.aborted) throw translationAbortError();
+            const detail = error?.code ? `（${error.code}）` : "";
+            throw new Error(`无法连接 Zotero PDF2zh Server（${baseUrl}）：请确认 8890 服务已启动，或检查设置里的服务地址。${detail}`);
+        }
+        const health = this.parseServerJson(healthResponse);
+        if (healthResponse.status !== 200 || health?.status !== "ok") {
+            throw new Error(`Zotero PDF2zh Server 健康检查失败（HTTP ${healthResponse.status}）${health?.message ? `：${health.message}` : ""}`);
+        }
+        if (Array.isArray(health.engines) && health.engines.length && !health.engines.includes(engine)) {
+            throw new Error(`翻译服务不支持引擎「${engine}」；当前可用引擎：${health.engines.join("、")}`);
+        }
+
+        const requestBody = {
+            fileName: path.basename(options.input) || "paper.pdf",
+            fileContent: BufferCtor.from(pdfBytes).toString("base64"),
+            engine,
+            service,
+            sourceLang: cleanText(this.settings.translationSource) || "en",
+            targetLang: pdf2zhServerTargetLang(this.settings.translationTarget),
+            mono: mode === "mono",
+            dual: mode === "dual",
+            noDual: mode === "mono",
+            noMono: mode === "dual",
+            noWatermark: true,
+            dualMode: "LR",
+            qps: Math.max(1, Math.min(128, Number(this.settings.translationDualConcurrency) || 4)),
+            poolSize: 0,
+            asyncJob: true,
+            llm_api: {
+                apiType: "openai-compatible",
+                configMode: "replace",
+                apiUrl,
+                model,
+                apiKey: apiKey.trim(),
+                extraData: this.pdf2zhServerExtraData(reasoningEffort)
+            }
+        };
+        let acceptedResponse;
+        try {
+            acceptedResponse = await this.httpRequest(`${baseUrl}/translate`, {
+                method: "POST",
+                headers: {
+                    "X-PDF2zh-Protocol": "accepted",
+                    "X-PDF2zh-Plugin-Version": PLUGIN_VERSION
+                },
+                json: requestBody,
+                signal,
+                timeout: 60000
+            });
+        } catch (error) {
+            if (error?.name === "AbortError" || signal?.aborted) throw translationAbortError();
+            throw new Error(`提交翻译任务失败：${errorMessage(error)}`);
+        }
+        const accepted = this.parseServerJson(acceptedResponse);
+        if (acceptedResponse.status < 200 || acceptedResponse.status >= 300 || !accepted?.taskId) {
+            throw this.pdf2zhServerFailure(accepted, `提交翻译任务失败（HTTP ${acceptedResponse.status}）`);
+        }
+        const taskId = accepted.taskId;
+        const pollInterval = Math.max(10, Number(options.pollIntervalMs) || 1000);
+        const timeoutMs = Math.max(pollInterval, Number(options.timeoutMs) || 30 * 60 * 1000);
+        const deadline = Date.now() + timeoutMs;
+        let lastProgress = { progress: 0, message: "已提交翻译任务，等待服务端接收…" };
+        onProgress(lastProgress);
+        let finalTask = null;
+
+        try {
+            while (true) {
+                if (signal?.aborted) throw translationAbortError();
+                if (Date.now() > deadline) {
+                    await this.cancelPdf2zhServerTask(baseUrl, taskId);
+                    const error = new Error(`翻译超时（${Math.round(timeoutMs / 60000)} 分钟），已请求服务端取消任务`);
+                    error.code = "ETIMEDOUT";
+                    throw error;
+                }
+                const tasksResponse = await this.httpRequest(`${baseUrl}/api/tasks`, { method: "GET", signal, timeout: 15000 });
+                const tasksPayload = this.parseServerJson(tasksResponse);
+                let task = (Array.isArray(tasksPayload?.tasks) ? tasksPayload.tasks : []).find((entry) => entry?.taskId === taskId);
+                if (!task) {
+                    const historyResponse = await this.httpRequest(`${baseUrl}/api/history`, { method: "GET", signal, timeout: 15000 });
+                    const historyPayload = this.parseServerJson(historyResponse);
+                    task = (Array.isArray(historyPayload?.history) ? historyPayload.history : []).find((entry) => entry?.taskId === taskId);
+                }
+                if (task) {
+                    const status = cleanText(task.status);
+                    const progressValue = Number(task.progress);
+                    const progress = Number.isFinite(progressValue) ? progressValue : lastProgress.progress;
+                    const queueValue = Number(task.queuePosition);
+                    const queuePosition = Number.isFinite(queueValue) ? queueValue : undefined;
+                    const message = cleanText(task.message || task.error);
+                    if (progress !== lastProgress.progress || queuePosition !== lastProgress.queuePosition || message !== lastProgress.message) {
+                        lastProgress = { progress, message, queuePosition };
+                        onProgress(lastProgress);
+                    }
+                    const finished = task.finished === true || ["完成", "失败", "已取消", "success", "failed", "cancelled"].includes(status);
+                    if (finished) {
+                        finalTask = task;
+                        break;
+                    }
+                }
+                await this.delayWithAbort(pollInterval, signal);
+            }
+        } catch (error) {
+            if (error?.name === "AbortError" || signal?.aborted) {
+                await this.cancelPdf2zhServerTask(baseUrl, taskId);
+                throw translationAbortError();
+            }
+            throw error;
+        }
+
+        const finalStatus = cleanText(finalTask.status);
+        if (["已取消", "cancelled", "canceled"].includes(finalStatus)) throw new Error("翻译任务已被取消");
+        const fileList = Array.isArray(finalTask.fileList) && finalTask.fileList.length
+            ? finalTask.fileList
+            : (Array.isArray(finalTask.result?.fileList) ? finalTask.result.fileList : []);
+        const failed = ["失败", "failed", "error"].includes(finalStatus) || finalTask.error || finalTask.result?.errorCode || finalTask.result?.status === "error";
+        if (failed && !fileList.length) throw this.pdf2zhServerFailure(finalTask, "翻译失败");
+        if (!fileList.length) throw new Error("翻译任务已完成，但服务端没有返回译文文件");
+        const filename = this.pickPdf2zhServerFile(fileList, mode);
+        if (!filename) throw new Error("翻译结果中没有找到可用的 PDF 译文文件");
+        onProgress({ progress: 100, message: `正在下载译文 ${filename}`, queuePosition: undefined });
+        let downloadResponse;
+        try {
+            downloadResponse = await this.httpRequest(`${baseUrl}/translatedFile/${encodeURIComponent(filename)}`, { method: "GET", signal, timeout: 120000 });
+        } catch (error) {
+            if (error?.name === "AbortError" || signal?.aborted) throw translationAbortError();
+            throw new Error(`下载译文失败：${errorMessage(error)}`);
+        }
+        if (downloadResponse.status !== 200) {
+            const payload = this.parseServerJson(downloadResponse);
+            throw new Error(`下载译文失败（HTTP ${downloadResponse.status}）：${cleanText(payload?.message) || filename}`);
+        }
+        const bytes = new Uint8Array(downloadResponse.buffer);
+        if (!bytes.byteLength) throw new Error("下载到的译文文件为空");
+        return { bytes, filename, mode, taskId };
+    }
+
     async runPdf2zh(options) {
         const mode = options.mode === "dual" ? "dual" : "mono";
         const runner = this.processRunner || this.defaultProcessRunner.bind(this);
@@ -4353,15 +9480,28 @@ class ZoteroNotesPlugin extends Plugin {
     }
 
     async translationAttachment(item, mode = "mono", options = {}) {
-        const attachment = (item.attachments || []).find((candidate) => candidate.data?.contentType === "application/pdf");
+        // 只认文件型 PDF 附件：链接型（imported_url / linked_url）没有本地文件，/file/view/url 会返回 400。
+        const attachment = this.pdfAttachments(item)[0];
         if (!attachment) throw new Error("没有可翻译的 PDF 原稿");
         const result = await this.zoteroRequest(`${USER_PREFIX}/items/${attachment.key}/file/view/url`, { signal: options.signal });
         const input = decodeURIComponent(new URL(result.data).pathname).replace(/^\/+/, "");
-        const outputDir = this.nodeRequire("path").dirname(input);
-        const translated = await this.runPdf2zh({ input, outputDir, mode, signal: options.signal });
-        const fs = this.nodeRequire("fs");
-        const bytes = new Uint8Array(fs.readFileSync(translated.outputPath));
-        const filename = this.nodeRequire("path").basename(translated.outputPath);
+        let translated;
+        if (this.translationBackend() === "server") {
+            translated = await this.runPdf2zhServer({ input, mode, signal: options.signal, onProgress: options.onProgress });
+        } else {
+            const outputDir = this.nodeRequire("path").dirname(input);
+            translated = await this.runPdf2zh({ input, outputDir, mode, signal: options.signal });
+        }
+        let bytes;
+        let filename;
+        if (translated.bytes) {
+            bytes = translated.bytes;
+            filename = translated.filename;
+        } else {
+            const fs = this.nodeRequire("fs");
+            bytes = new Uint8Array(fs.readFileSync(translated.outputPath));
+            filename = this.nodeRequire("path").basename(translated.outputPath);
+        }
         const created = await this.withWriteKey((apiKey) => this.zoteroRequest(`${USER_PREFIX}/items`, {
             method: "POST",
             apiKey,
@@ -4380,8 +9520,10 @@ class ZoteroNotesPlugin extends Plugin {
         const createdEntry = created.data?.successful?.["0"];
         const key = createdEntry?.key || createdEntry?.data?.key;
         if (!key) throw new Error("译稿附件创建失败");
+        let uploaded;
         try {
-            return await this.uploadZoteroFile(key, bytes, filename, { signal: options.signal });
+            uploaded = await this.uploadZoteroFile(key, bytes, filename, { signal: options.signal });
+            await this.recordActivity("translation");
         } catch (error) {
             try {
                 await this.withWriteKey(async (apiKey) => {
@@ -4399,6 +9541,14 @@ class ZoteroNotesPlugin extends Plugin {
             } catch {}
             throw error;
         }
+        if (!options.importToSiyuan) return uploaded;
+        const siyuan = await this.importAttachmentData(item, {
+            key,
+            filename,
+            bytes,
+            modified: 0
+        }, { signal: options.signal, translation: true });
+        return { ...uploaded, siyuan };
     }
 
     initTranslationState() {
@@ -4441,13 +9591,26 @@ class ZoteroNotesPlugin extends Plugin {
     }
 
     async runTranslationJob(item, controller) {
+        const mode = this.translationJobs.get(item.key)?.mode || "mono";
+        const onProgress = (progress) => {
+            const job = this.translationJobs.get(item.key);
+            if (!job || job.status !== "running") return;
+            this.translationJobs.set(item.key, {
+                ...job,
+                progress: Number.isFinite(Number(progress?.progress)) ? Number(progress.progress) : job.progress,
+                message: cleanText(progress?.message || ""),
+                queuePosition: progress?.queuePosition
+            });
+            this.renderTranslationStatus();
+        };
         try {
-            const result = await this.translationAttachment(item, this.translationJobs.get(item.key)?.mode || "mono", { signal: controller.signal });
-            this.translationJobs.set(item.key, { status: controller.signal.aborted ? "cancelled" : "completed", mode: this.translationJobs.get(item.key)?.mode || "mono", error: "", result });
+            const result = await this.translationAttachment(item, mode, { signal: controller.signal, onProgress });
+            this.translationJobs.set(item.key, { status: controller.signal.aborted ? "cancelled" : "completed", mode, error: "", result, progress: 100 });
         } catch (error) {
             const cancelled = controller.signal.aborted || error.name === "AbortError";
-            this.translationJobs.set(item.key, { status: cancelled ? "cancelled" : "error", mode: this.translationJobs.get(item.key)?.mode || "mono", error: errorMessage(error) });
+            this.translationJobs.set(item.key, { status: cancelled ? "cancelled" : "error", mode, error: errorMessage(error) });
         }
+        this.renderTranslationStatus();
     }
 
     async waitForTranslationIdle(timeoutMs = 31 * 60 * 1000) {
@@ -4489,8 +9652,13 @@ class ZoteroNotesPlugin extends Plugin {
         const completed = values.filter((job) => job.status === "completed").length;
         const failed = values.filter((job) => job.status === "error").length;
         const cancelled = values.filter((job) => job.status === "cancelled").length;
-        this.renderStatus(`翻译：运行 ${running}，完成 ${completed}，失败 ${failed}，取消 ${cancelled}`);
-        this.updateTranslationStatusBar({ running, completed, failed, cancelled, total: values.length });
+        const detail = values
+            .filter((job) => job.status === "running")
+            .map((job) => job.message || (Number.isFinite(Number(job.progress)) ? `进度 ${Number(job.progress)}%` : ""))
+            .filter(Boolean)
+            .join("；");
+        this.renderStatus(`翻译：运行 ${running}，完成 ${completed}，失败 ${failed}，取消 ${cancelled}${detail ? `（${detail}）` : ""}`);
+        this.updateTranslationStatusBar({ running, completed, failed, cancelled, total: values.length, detail });
     }
 
     openTranslationDialog(item) {
@@ -4622,6 +9790,19 @@ class ZoteroNotesPlugin extends Plugin {
                     apiKey,
                     headers: { "Zotero-Write-Token": createWriteToken() },
                     body: [fallbackData]
+                });
+            }
+            // Zotero 的逐条失败是 HTTP 200 + failed 映射：类型被拒时同样要回退一次。
+            const rejected = created.data?.failed?.["0"];
+            const rejectedReason = cleanText(rejected?.message || rejected?.data?.message || "");
+            if (!created.data?.successful?.["0"] && /itemtype|preprint/i.test(rejectedReason)) {
+                const retryData = this.researchItemData(paper, "journalArticle");
+                retryData.collections = collectionKey ? [collectionKey] : [];
+                created = await this.zoteroRequest(`${USER_PREFIX}/items`, {
+                    method: "POST",
+                    apiKey,
+                    headers: { "Zotero-Write-Token": createWriteToken() },
+                    body: [retryData]
                 });
             }
             const saved = created.data?.successful?.["0"];
@@ -5047,7 +10228,68 @@ ZoteroNotesPlugin.stableHash = stableHash;
 ZoteroNotesPlugin.diffObjectVersions = diffObjectVersions;
 ZoteroNotesPlugin.composeLibraryFromObjects = composeLibraryFromObjects;
 ZoteroNotesPlugin.cacheToLibrary = cacheToLibrary;
+ZoteroNotesPlugin.totalResultsHeader = totalResultsHeader;
+ZoteroNotesPlugin.isPdfAttachment = isPdfAttachment;
+ZoteroNotesPlugin.pdfParentsFromItemObjects = pdfParentsFromItemObjects;
+ZoteroNotesPlugin.attachmentCountFromItemObjects = attachmentCountFromItemObjects;
 ZoteroNotesPlugin.analyzeFormatLosses = analyzeFormatLosses;
 ZoteroNotesPlugin.prepareNoteMarkdown = prepareNoteMarkdown;
+ZoteroNotesPlugin.stripLeadingTitleHeading = stripLeadingTitleHeading;
+ZoteroNotesPlugin.normalizeReadStatus = normalizeReadStatus;
+ZoteroNotesPlugin.normalizeReadProgress = normalizeReadProgress;
+ZoteroNotesPlugin.readStateFromAttrs = readStateFromAttrs;
+ZoteroNotesPlugin.readStateAttrs = readStateAttrs;
+ZoteroNotesPlugin.normalizeReadingStateCache = normalizeReadingStateCache;
+ZoteroNotesPlugin.ATTR_READ_STATUS = ATTR_READ_STATUS;
+ZoteroNotesPlugin.ATTR_READ_PROGRESS = ATTR_READ_PROGRESS;
+ZoteroNotesPlugin.READ_STATUSES = READ_STATUSES;
+ZoteroNotesPlugin.ACTIVITY_TYPES = ACTIVITY_TYPES;
+ZoteroNotesPlugin.ACTIVITY_WINDOW_DAYS = ACTIVITY_WINDOW_DAYS;
+ZoteroNotesPlugin.normalizeActivityLog = normalizeActivityLog;
+ZoteroNotesPlugin.pruneActivityLog = pruneActivityLog;
+ZoteroNotesPlugin.summarizeActivity = summarizeActivity;
+ZoteroNotesPlugin.summarizeReadStatus = summarizeReadStatus;
+ZoteroNotesPlugin.countCitationKeys = countCitationKeys;
+ZoteroNotesPlugin.csvCell = csvCell;
+ZoteroNotesPlugin.buildStatisticsCsv = buildStatisticsCsv;
+ZoteroNotesPlugin.statisticsExportPath = statisticsExportPath;
+ZoteroNotesPlugin.ATTR_RELATED = ATTR_RELATED;
+ZoteroNotesPlugin.ATTR_RELATED_LINK = ATTR_RELATED_LINK;
+ZoteroNotesPlugin.RELATION_TYPES = RELATION_TYPES;
+ZoteroNotesPlugin.relationKeysFromUris = relationKeysFromUris;
+ZoteroNotesPlugin.creatorTokens = creatorTokens;
+ZoteroNotesPlugin.tagTokens = tagTokens;
+ZoteroNotesPlugin.collectionTokens = collectionTokens;
+ZoteroNotesPlugin.sharedTokens = sharedTokens;
+ZoteroNotesPlugin.buildSimilarityCandidates = buildSimilarityCandidates;
+ZoteroNotesPlugin.mergeRelationCandidates = mergeRelationCandidates;
+ZoteroNotesPlugin.sortAndLimitCandidates = sortAndLimitCandidates;
+ZoteroNotesPlugin.normalizeManualRelations = normalizeManualRelations;
+ZoteroNotesPlugin.DEFAULT_ATTACHMENT_IMPORT_DIR = DEFAULT_ATTACHMENT_IMPORT_DIR;
+ZoteroNotesPlugin.ATTACHMENT_LEDGER_FILE = ATTACHMENT_LEDGER_FILE;
+ZoteroNotesPlugin.normalizeAttachmentImportDir = normalizeAttachmentImportDir;
+ZoteroNotesPlugin.safeAttachmentFilename = safeAttachmentFilename;
+ZoteroNotesPlugin.attachmentMarkdownLink = attachmentMarkdownLink;
+ZoteroNotesPlugin.normalizeAttachmentLedger = normalizeAttachmentLedger;
+ZoteroNotesPlugin.DEFAULT_HOME_TEMPLATE = DEFAULT_HOME_TEMPLATE;
+ZoteroNotesPlugin.DEFAULT_SETTINGS = DEFAULT_SETTINGS;
+ZoteroNotesPlugin.REASONING_EFFORTS = REASONING_EFFORTS;
+ZoteroNotesPlugin.ATTR_HOME = ATTR_HOME;
+ZoteroNotesPlugin.pdfPageCountFromBytes = pdfPageCountFromBytes;
+ZoteroNotesPlugin.isTranslationFilename = isTranslationFilename;
+ZoteroNotesPlugin.computeReadingProgress = computeReadingProgress;
+ZoteroNotesPlugin.deriveReadStatusFromProgress = deriveReadStatusFromProgress;
+ZoteroNotesPlugin.parseLastPageIndexSettings = parseLastPageIndexSettings;
+ZoteroNotesPlugin.FAILURE_MESSAGE_MS = FAILURE_MESSAGE_MS;
+ZoteroNotesPlugin.ATTR_CITES = ATTR_CITES;
+ZoteroNotesPlugin.ATTR_STYLE = ATTR_STYLE;
+ZoteroNotesPlugin.ATTR_BIBSNAP = ATTR_BIBSNAP;
+ZoteroNotesPlugin.ITEM_EDITOR_FIELDS = ITEM_EDITOR_FIELDS;
+ZoteroNotesPlugin.itemEditFieldSpecs = itemEditFieldSpecs;
+ZoteroNotesPlugin.creatorsToText = creatorsToText;
+ZoteroNotesPlugin.parseCreatorsText = parseCreatorsText;
+ZoteroNotesPlugin.tagsToText = tagsToText;
+ZoteroNotesPlugin.parseTagsText = parseTagsText;
+ZoteroNotesPlugin.itemEditPatch = itemEditPatch;
 
 module.exports = ZoteroNotesPlugin;

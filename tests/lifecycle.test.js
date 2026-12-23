@@ -17,7 +17,7 @@ test("onDataChanged reloads storage without writing or refreshing", async () => 
         throw new Error("onDataChanged must not refresh Zotero");
     };
     await plugin.onDataChanged();
-    assert.equal(reads, 4);
+    assert.equal(reads, 5);
     assert.equal(plugin.settings.notebook, "new-notebook");
     assert.equal(plugin.library.importedAt, 456);
     assert.equal(plugin.bindings["server:ITEMKEY1"].itemKey, "ITEMKEY1");

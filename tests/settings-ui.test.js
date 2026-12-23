@@ -1,18 +1,29 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const { makePlugin, remoteItem } = require("./helpers/load-plugin.js");
+
+function withSimpleDocument(run) {
+    const previous = globalThis.document;
+    globalThis.document = {
+        createElement: (tag) => ({ tagName: String(tag).toUpperCase(), className: "", textContent: "", children: [], append(...items) { this.children.push(...items); } })
+    };
+    return run().finally(() => { globalThis.document = previous; });
+}
 
 const ALL_KEYS = [
     "notebook", "rootName", "authorLimit",
     "autoImport", "syncMode", "librarySyncInterval", "noteSyncInterval", "workflowQueueEnabled",
-    "citationStyle", "citationForm", "bibliographyHeading", "citeKeyFormat", "defaultPaperTags", "noteTemplate",
-    "pdf2zhPath", "translationSource", "translationTarget", "translationConcurrency", "translationDualConcurrency", "translationSecretNames"
+    "readingSyncEnabled", "readingStartPercent", "readingDonePercent",
+    "citationStyle", "citationForm", "bibliographyHeading", "citeKeyFormat", "defaultPaperTags", "noteTemplate", "homeTemplate",
+    "pdf2zhPath", "translationBackend", "translationServerUrl", "translationServerEngine", "translationServerService", "translationServerModel", "translationServerReasoningEffort", "translationServerApiUrl", "translationServerSecretName",
+    "translationSource", "translationTarget", "translationConcurrency", "translationDualConcurrency", "translationSecretNames"
 ];
 
-test("settings schema exposes five workflow tabs and every existing setting", () => {
+test("settings schema exposes six workflow tabs and every existing setting", () => {
     const plugin = makePlugin();
     const tabs = plugin.settingsTabs();
-    assert.deepEqual(tabs.map((tab) => tab.id), ["basic", "sync", "writing", "translation", "advanced"]);
+    assert.deepEqual(tabs.map((tab) => tab.id), ["basic", "sync", "writing", "translation", "related", "advanced"]);
     const keys = tabs.flatMap((tab) => tab.fields.map((field) => field.key).filter(Boolean));
     for (const key of ALL_KEYS) assert.ok(keys.includes(key), `missing ${key}`);
 });
@@ -63,6 +74,48 @@ test("binding inspection runs only on demand and reports recoverable issues", as
     assert.deepEqual(issues.map((issue) => issue.itemKey), ["PAPER001"]);
 });
 
+
+test("writing template hints wrap placeholders as unbreakable spans", async () => {
+    await withSimpleDocument(async () => {
+        const plugin = makePlugin();
+        const container = { children: [], append(...items) { this.children.push(...items); } };
+        plugin.appendHintWithPlaceholders(container, "可用占位符：{{title}} {{authors}} {{DOI}}；条件 {{if 字段}}…{{end}}。");
+        const placeholders = container.children.filter((child) => String(child.className).includes("__placeholder"));
+        assert.deepEqual(placeholders.map((child) => child.textContent), ["{{title}}", "{{authors}}", "{{DOI}}", "{{if 字段}}", "{{end}}"]);
+        assert.equal(container.children.map((child) => child.textContent).join(""), "可用占位符：{{title}} {{authors}} {{DOI}}；条件 {{if 字段}}…{{end}}。");
+        const css = fs.readFileSync("index.css", "utf8");
+        assert.match(css, /\.siyuan-plugin-zotero-notes__placeholder\s*\{[^}]*white-space:\s*nowrap/);
+        assert.match(css, /\.siyuan-plugin-zotero-notes__settings-hint\s*\{[^}]*overflow-wrap:\s*break-word/);
+        assert.match(css, /\.siyuan-plugin-zotero-notes__settings-hint\s*\{[^}]*word-break:\s*keep-all/);
+    });
+});
+
+test("checkbox settings use the visible host switch style", async () => {
+    const previous = globalThis.document;
+    globalThis.document = {
+        createElement: (tag) => ({
+            tagName: String(tag).toUpperCase(), className: "", textContent: "", children: [], dataset: {}, attributes: {},
+            append(...items) { this.children.push(...items); },
+            addEventListener() {},
+            setAttribute(name, value) { this.attributes[name] = value; }
+        })
+    };
+    try {
+        const plugin = makePlugin();
+        plugin.settingsDraft = { ...plugin.settings };
+        plugin.settingControls = {};
+        const field = plugin.createSettingsField({ key: "readingSyncEnabled", label: "自动同步阅读进度", type: "checkbox", hint: "提示" });
+        const control = field.children.find((child) => child.dataset && child.dataset.key === "readingSyncEnabled");
+        assert.ok(control, "checkbox control missing");
+        assert.equal(control.type, "checkbox");
+        assert.equal(control.className, "b3-switch");
+        assert.equal(control.attributes["aria-label"], "自动同步阅读进度");
+        const css = fs.readFileSync("index.css", "utf8");
+        assert.match(css, /\.siyuan-plugin-zotero-notes__settings-field input\[type="checkbox"\]\.b3-switch\s*\{[^}]*justify-self:\s*start/);
+    } finally {
+        globalThis.document = previous;
+    }
+});
 
 test("onDataChanged does not erase a draft while the settings surface is open", async () => {
     const plugin = makePlugin();

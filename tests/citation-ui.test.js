@@ -187,3 +187,101 @@ test("mergeIntoZoteroItem only fills empty fields", async () => {
     assert.equal(patches[0].options.body.title, undefined);
     assert.equal(patches[0].options.body.abstractNote, "摘要");
 });
+
+function makeMenuNode(tag = "div") {
+    const node = {
+        tagName: String(tag).toUpperCase(),
+        className: "",
+        textContent: "",
+        type: "",
+        children: [],
+        handlers: {},
+        classList: {
+            contains(name) { return String(node.className).split(/\s+/).includes(name); },
+            add() {}
+        },
+        append(...children) { node.children.push(...children); },
+        addEventListener(type, handler) { node.handlers[type] = handler; },
+        getBoundingClientRect() { return { x: 0, y: 0, width: 240, height: 24 }; },
+        querySelectorAll(selector) {
+            const wanted = String(selector).replace(/^\./, "");
+            const found = [];
+            const walk = (current) => {
+                current.children.forEach((child) => {
+                    if (String(child.className).split(/\s+/).includes(wanted)) found.push(child);
+                    walk(child);
+                });
+            };
+            walk(node);
+            return found;
+        }
+    };
+    return node;
+}
+
+function withLinkMenu(run) {
+    const previousDocument = globalThis.document;
+    const menu = makeMenuNode("div");
+    menu.className = "b3-menu";
+    const items = makeMenuNode("div");
+    items.className = "b3-menu__items";
+    menu.append(items);
+    globalThis.document = {
+        querySelectorAll: (selector) => (selector === ".b3-menu" ? [menu] : []),
+        createElement: (tag) => makeMenuNode(tag)
+    };
+    const labels = () => items.children
+        .map((item) => item.children.find((child) => String(child.className).includes("b3-menu__label")))
+        .map((label) => (label ? label.textContent : ""));
+    return Promise.resolve()
+        .then(() => run({ menu, items, labels }))
+        .finally(() => { globalThis.document = previousDocument; });
+}
+
+test("link menu appends the citation entries once when a citation anchor is fresh", async () => {
+    await withLinkMenu(async ({ labels }) => {
+        const plugin = makePlugin();
+        plugin.zoteroLinkContext = { href: "zotero://select/library/items/PAPER001?f=csl&zkeys=PAPER001", at: Date.now() };
+        plugin.citationContext = {
+            href: "zotero://select/library/items/PAPER001?f=csl&zkeys=PAPER001",
+            text: "[1]",
+            keys: ["PAPER001"],
+            form: "numeric",
+            blockId: "block1",
+            docId: "doc1",
+            at: Date.now()
+        };
+        plugin.appendZoteroLinkMenuItem();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        // 同一个菜单再补一次：同名入口不能重复。
+        plugin.appendZoteroLinkMenuItem();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+
+        const appended = labels();
+        const expected = [
+            plugin.t("openZoteroLink"),
+            `${plugin.t("editCitation")}…`,
+            plugin.t("citationFormNumeric"),
+            plugin.t("citationFormAuthorDate"),
+            plugin.t("citationFormNarrative"),
+            `${plugin.t("citationStyle")}…`,
+            plugin.t("locateCitation"),
+            plugin.t("refreshCitations")
+        ];
+        expected.forEach((label) => assert.ok(appended.includes(label), `missing ${label}`));
+        assert.equal(appended.length, expected.length);
+        assert.equal(new Set(appended).size, appended.length);
+    });
+});
+
+test("link menu appends only the Zotero entry without a citation anchor", async () => {
+    await withLinkMenu(async ({ labels }) => {
+        const plugin = makePlugin();
+        plugin.zoteroLinkContext = { href: "zotero://open-pdf/library/items/PDF1?page=2", at: Date.now() };
+        plugin.citationContext = null;
+        plugin.appendZoteroLinkMenuItem();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+
+        assert.deepEqual(labels(), [plugin.t("openZoteroLink")]);
+    });
+});

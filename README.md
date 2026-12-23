@@ -1,199 +1,407 @@
-# Zotero Notes for SiYuan
-
-[简体中文](README_zh_CN.md)
-
-A SiYuan desktop plugin for browsing a Zotero 10+ library, creating paper notes on demand, and syncing a SiYuan `Note` document back to the corresponding Zotero item.
-
-> **Release 0.6.0**
->
-> This release is prepared for public distribution: download `package.zip` from the repository [Releases](https://github.com/bnoij/siyuan-plugin-zotero-notes/releases). Keep an independent backup of your SiYuan workspace and Zotero data, and report reproduction steps or ideas through [GitHub Issues](https://github.com/bnoij/siyuan-plugin-zotero-notes/issues).
-
-![Zotero Notes preview](preview.png)
-
-## Features
-
-- Imports all personal-library items, nested collections, and attachment indexes automatically.
-- Preserves the Zotero collection hierarchy in a searchable SiYuan Dock.
-- Filters items by title, author, year, or tag.
-- Creates documents only when requested; importing the library does not create documents in bulk.
-- Creates a plugin-managed paper document and a writable `Note` child document.
-- Generates basic metadata, abstract, tags, and local/Zotero attachment links.
-- Refreshes paper metadata without changing `Note`.
-- Exports standard Markdown and converts it into a sanitized, editable Zotero rich-text note.
-- Shows a rendered sync preview and lists formats that may be lost on upload; later syncs update the same child note, with version preconditions to avoid overwriting conflicting edits.
-- Limits the number of authors shown per item, replacing the rest with "et al." to keep long author lists from overflowing.
-- Offers separate auto-sync intervals for the library and for note uploads (in minutes, 0 disables), uploading only notes whose content changed.
-- Library refreshes are incremental by default: Zotero local versions are compared first, so only changed items are fetched and deletions are detected; a full-sync mode is available in the settings.
-- Paper documents carry `custom-zotero-*` attribute markers; bindings and automatic migration are resolved through SiYuan's database using those markers.
-- Migrates existing paper notes under a new root document automatically when the notebook or root document name changes, renaming same-title documents with an itemKey suffix.
-- Uses SiYuan theme variables for the Dock panel and buttons so it adapts to light, dark, and third-party themes.
-- Inserts numeric, author-date, or narrative citations from a multi-item selector and maintains a refreshable bibliography.
-- Adds a right-click menu on citations: edit the citation (add or remove items), switch the form, switch the style, locate the entry in the bibliography, and refresh the citations of the current document.
-- Keeps an undo stack for citation operations (20 steps per document, `Ctrl+Alt+Z`), covering the writes that the editor `Ctrl+Z` cannot reach.
-- Stores the last rendered text of every cited item as a document snapshot, so entries deleted from Zotero or missing on another machine are still shown from the snapshot and explicitly reported.
-- Makes the bibliography heading configurable and appends a ↗ link that selects the entry in Zotero.
-- Shows a four-step getting started guide on first use, replayable from the settings.
-- Offers "merge (fill empty fields only)" when importing, so duplicates do not have to be recreated.
-- Applies default tags to every paper document after saving, keeping the tags you already set.
-- Adds a citation key column to the paper database, with an optional `{author}{year}{title}` template used by the exports.
-- Provides an environment check that reports the Zotero connection, the pdf2zh executable, and the secret configuration in one view.
-- Shows live translation progress and failure reasons in the bottom-left status bar.
-- Imports PDF highlights, comments, page numbers, and Zotero deep links into a managed Note annotation section without changing other content.
-- Exports GB/T 7714, APA, IEEE, BibTeX/BibLaTeX, Typst, and LaTeX citations, plus Markdown, Word, and LaTeX documents.
-- Provides safe initial Note templates with whitelisted metadata and if/range controls, never arbitrary JavaScript evaluation.
-- Maps papers to native SiYuan database rows bound by paper document ID without duplicate rows on repeat sync.
-- Imports CSL-JSON and BibTeX files, and retrieves metadata from DOI, arXiv, ISBN, PMID/PMCID, and URLs.
-- Extracts XMP and limited text streams from local PDFs, showing metadata source and confidence; filenames are only low-confidence fallbacks.
-- Uses an existing pdf2zh installation to create mono or dual PDF attachments while preserving originals, with bounded concurrency, per-item cancellation, failure cleanup, and process timeouts.
-- Renumbers citations across a document tree, builds a managed `Reference` child document, and assigns cited papers to a stable Connected Documents collection.
-- Exposes `ensure_papers`, `write_documents`, `refresh_library`, and `translate_paper` Agent Actions plus bounded eventBus library payloads.
+# Zotero 笔记（SiYuan 插件）
+
+在思源笔记里直接管理 Zotero 10+ 文献库：浏览分类与条目、按需创建论文首页与可自由撰写的笔记页、把笔记回传成 Zotero 子笔记、把 PDF 标注和附件带回思源、插入可刷新的文献引用与参考文献，并把阅读状态、阅读进度、翻译与批量操作都收进一个面板里。
 
-## Requirements
+> 当前版本：**0.7.0**（见 [Releases](https://github.com/bnoij/siyuan-plugin-zotero-notes/releases) 下载 `package.zip`）。
+> `README_zh_CN.md` 与本文件内容保持一致；插件设置里的中文/英文界面文案见 `i18n/`。
+> 更细的逐步手册与开发复盘见 [docs/manual/README.md](docs/manual/README.md) 与 [docs/development-lessons.zh_CN.md](docs/development-lessons.zh_CN.md)。
+
+![Zotero 笔记预览](preview.png)
+
+---
+
+## 功能特性
+
+### 1. Dock 侧边栏：三按钮与单选列表
+
+打开左侧 Dock 的「Zotero 笔记」图标即可看到文库面板：
+
+- **顶部工具栏**：搜索框（按标题、作者、年份、标签过滤）和**状态筛选**下拉（全部 / 未读 / 在读 / 已读 / 搁置 / 未设置），两者可叠加使用。
+- **状态行**：显示文献数量与当前状态（蓝点就绪、转圈加载中、绿点成功、红点失败）；过滤时显示「可见数 / 总数」。
+- **分类树**：保留 Zotero 的嵌套分类层级与「未分类条目」虚拟分类；折叠的分类不渲染条目行，大文库也能保持轻快。
+- **单选列表**：条目行显示题名、作者 · 年份、阅读状态徽标、进度条与百分比（未设置过时显示「未设置」与「—」）；点击条目或按回车/空格选中一条，同一时刻只选中一条。
+- **底部三个按钮**：**打开首页**、**打开笔记**、**更多**，全部作用于当前选中的那一条文献；没有选中条目时三个按钮禁用。
+- **「更多」菜单**（按实际顺序）：资源页、刷新元数据、回传 Note、导入 PDF 标注、导入附件到思源、在 Zotero 中打开 PDF、跳回 PDF 标注…、翻译 PDF、移动到文献库、设置阅读状态…、编辑条目…、相关文献…、在 Zotero 中选中、删除条目…。需要已有文档的操作（刷新元数据、回传 Note、导入 PDF 标注、翻译 PDF、移动到文献库）在未建笔记或未绑定时置灰，其余操作随时可用。
+- **行内反馈**：执行条目操作时，该行先显示进行中，结束后按真实结果显示成功或失败；取消或无事发生时清除指示，不会假装成功。
+
+### 2. 论文首页、笔记页与可自定义模板
+
+- 每篇文献第一次「新建笔记」时创建两篇文档：插件维护的**论文首页**（`Zotero/论文题名`）和用户自由撰写的**笔记页**（`Zotero/论文题名/Note`）。导入文库本身只建立索引，不会批量建文档。
+- **论文首页**默认包含：刷新 / 编辑条目 / 笔记链接、更新时间、标题、元数据表（标题、作者、年份、期刊、DOI、类型、卷期页、链接、引用键、附件数量与已导入数量、是否已翻译、阅读状态、阅读进度）、摘要、标签、附件与同步状态表（文件名、大小、页数、状态、Zotero 打开/选中、思源打开）。打开首页时会自动从 Zotero 刷新，也可点页内「刷新」或 Dock 里的「刷新元数据」。
+- **笔记页**就是普通的思源文档，写完后点「回传 Note」：先看渲染预览，再确认写入对应的 Zotero 子笔记；重复回传更新同一篇子笔记，不会重复新建。回传前会检查版本，Zotero 侧已被改动时报告冲突而不是覆盖。
+- **可自定义模板**：设置 → 写作中有「论文首页模板」与「笔记页模板」两个文本框，只影响之后新建或刷新的文档。
+  - 首页模板可用占位符：`{{title}} {{authors}} {{year}} {{journal}} {{DOI}} {{abstract}} {{metadataTable}} {{tagList}} {{attachmentTable}} {{refreshButton}} {{editButton}} {{updatedAt}} {{noteLink}} {{itemKey}} {{readStatusText}} {{readProgressText}} {{readSummary}}`；附件循环 `{{range attachments}}…{{end}}` 内可用 `{{.title}} {{.filename}} {{.typeText}} {{.sizeText}} {{.pagesText}} {{.importedText}} {{.translatedText}} {{.importedPath}} {{.openLink}} {{.selectLink}} {{.siyuanLink}}`。
+  - 笔记页模板可用：`{{title}} {{authors}} {{year}} {{journal}} {{DOI}} {{abstract}} {{noteLink}} {{homeLink}} {{itemKey}}`，标签循环 `{{range tags}}- {{.}}{{end}}`，条件 `{{if 字段}}…{{else}}…{{end}}`。
+  - 模板不执行 JavaScript，也不支持属性链；未知占位符会安全留空，已有笔记页不会被模板改写。
+
+### 3. 附件导入思源与导入台账
+
+- Dock「更多」或资源页的「导入附件到思源」会把该文献在 Zotero 里的文件附件（`imported_file` / `linked_file`）复制进思源工作空间，默认落在 `data/assets/zotero/<条目 key>/`；可在设置 → 基础里改「附件导入目录」，不在 `assets/` 下会自动归入 `assets/`，越界路径会被拒绝并回退到默认值。
+- **导入台账**（插件私有目录下的 `attachment-ledger.json`）按「条目 key + 附件 key」记录文件名、大小、内容哈希、思源资源路径与导入时间：
+  - 内容没变且思源资源仍在 → 跳过（显示「未变化」），不会产生重复文件；
+  - Zotero 侧附件更新（哈希变化）→ 覆盖导入并替换旧资源；
+  - 思源侧资源缺失 → 自动补回；
+  - 导入结果按「新增或更新 / 未变化 / 失败」汇总，并提示落点目录。
+- 转换出来的译稿也会先作为 Zotero 子附件保存，再随附件一起进入思源；论文首页的附件表会标出「已导入 / 未导入」「译稿」，并给出来源文件大小与 PDF 页数。
+
+### 4. 阅读状态与阅读进度自动同步
+
+- 每篇文献维护**阅读状态**（未读 / 在读 / 已读 / 搁置）与 **0–100% 阅读进度**。落点是论文首页文档属性 `custom-zotero-read-status` 与 `custom-zotero-read-progress`，插件私有存储只做缓存：文档属性才是准绳；还没绑定论文首页的条目会先存在插件缓存里，建页后自动补写。
+- **联动规则**：只改状态、不动进度时，「已读」自动补 100%，「未读」自动补 0%；显式填写了进度则按进度为准。
+- **手动设置**：Dock 条目「更多」→「设置阅读状态…」（文档树右键、编辑器块菜单同样可达）；也可在资源页勾选多篇后点「设置阅读状态…」批量修改。Dock 条目行实时显示状态徽标与进度条。
+- **自动同步**：设置 → 同步中的「自动同步阅读进度」默认开启。打开论文首页、打开笔记页或刷新 Dock 列表时，插件从 Zotero 读取每个 PDF 附件的最近阅读页（`lastPageIndex_u_<附件 key>`）与总页数，按 `(lastPageIndex + 1) / totalPages` 换算成百分比并更新状态与进度：
+  - 进度达到「进入「在读」的进度阈值（%）」（默认 1，0% 始终为未读）且未达已读阈值 → 在读；
+  - 进度达到「进入「已读」的进度阈值（%）」（默认 95）→ 已读；
+  - 两个阈值要求「在读阈值 ≤ 已读阈值」；
+  - Zotero 不可达、附件进度不可信（如 EPUB 的 CFI 字符串）或没有可靠进度时**保持原值**，不会用 0 或空值覆盖手动设置；
+  - 自动同步得到的有效进度会覆盖手动设置；关闭开关或 Zotero 无可靠进度时保留手动设置。
+- 论文首页元数据表与 Dock 徽标显示同步后的结果。
+
+### 5. 条目编辑与删除（强二次确认与版本冲突处理）
+
+- **编辑条目**：Dock「更多」→「编辑条目…」，或论文首页里的「编辑条目」链接。对话框从 Zotero 读取该条目当前数据与版本号，按条目类型只展示 Zotero 支持的字段（标题、作者、日期、期刊/会议论文集/书名/学位单位/机构/出版社/出版地、卷、期、页码、DOI、ISSN、ISBN、链接、语言、摘要、标签；作者每行一位「姓, 名」，多个标签用逗号分隔）。
+  - 保存时只提交改动过的字段，并通过 `If-Unmodified-Since-Version` 带上版本前提；
+  - 无改动时提示「没有需要保存的修改」；
+  - 成功后同步更新本地文库缓存并刷新论文首页，随后弹「已写回 Zotero」；
+  - 遇到 **HTTP 412 版本冲突**：不覆盖，显示「Zotero 侧条目已被修改」横幅，并提供「重新加载最新数据」（载入服务器最新字段与版本）或「保留我的修改」（收起横幅，自己决定怎么处理）两个按钮。
+- **删除条目**：Dock「更多」→「删除条目…」，或资源页选中条目后点「删除条目…」。这是**强二次确认**：
+  1. 对话框顶部红色警示说明「永久删除，无法恢复：Zotero 本地删除会直接移除条目，不会进入回收站」，并说明会连带删除 Zotero 侧的附件与子条目、思源里的论文首页与笔记页会保留（只在论文首页受管区标注「Zotero 条目已删除」）；
+  2. 列出要删除的条目（单个显示题名与 key；批量列出全部条目）与预估连带删除的附件数、子条目（笔记等）数；
+  3. 必须勾选「我确认要在 Zotero 中永久删除该条目及其附件与子条目，并知悉此操作不可恢复」；
+  4. 必须**逐字输入**确认短语：单个条目输入条目标题，批量输入「永久删除 N 个条目」；
+  5. 两项同时满足才可点击「永久删除」。删除前会先取最新版本并再次带上版本前提。
+  - 遇到 **HTTP 412 版本冲突**：提示「Zotero 侧条目已被修改，未执行删除；请取消后重新打开并确认最新版本」，确认按钮保持禁用，不会发出第二次删除请求；
+  - 批量删除**部分失败**（如第 2 条遇到 412）：已删除的成功条目从列表移出，对话框保留未删除条目、重置勾选与输入、重算剩余数量，并上报「部分删除未完成：已删除 X 个条目；题名（key）未删除：原因」；已删除的条目不会回滚，未删除的保持原样。
+
+### 6. 资源页：三栏与批量操作
+
+Dock「更多」→「资源页」，或命令面板「Zotero 笔记: 资源页」打开，一个对话框管理三类资源，每个标签带计数：
+
+- **条目**：搜索框 + 阅读状态筛选 + 多选列表（显示题名、作者 · 年份、阅读状态与进度）。可「全选 / 清空」；批量操作包括「导入附件到思源」「打开首页」「打开笔记」「刷新元数据」「设置阅读状态…」「删除条目…」。执行时显示进度条与「成功 / 跳过 / 失败」汇总。
+- **附件**：列出 Zotero 附件及其导入状态（已导入 / 未导入 / 仅链接，不可导入），显示所属文献与文件名；可勾选后批量「导入附件到思源」，进度条显示「正在导入 current/total：文件名」。
+- **笔记**：列出思源里的论文首页与笔记页（标注类型与所属条目 key，Zotero 条目已删除的会标出），可批量「打开首页」「打开笔记」。
+- 执行期间搜索、筛选、复选框与操作按钮统一禁用；一轮批量操作开始时会清掉上一轮的导入汇总，避免旧数字被误读为当前结果。对话框支持窄窗口与滚动，底部「关闭」始终可见。
+
+### 7. pdf2zh 翻译链路与模型配置
+
+- 翻译是可选能力，在设置 → 翻译里选择**翻译后端**：
+  - **Zotero PDF2zh Server（本机 8890）**：调用本机已运行的 Zotero PDF2zh Server（默认 `http://127.0.0.1:8890`），走 HTTP 异步任务：`/health` 健康检查 → `POST /translate` 提交（`X-PDF2zh-Protocol: accepted`）→ 轮询 `/api/tasks`（必要时回退 `/api/history`）→ 完成后从 `/translatedFile/<文件名>` 下载译文；支持进度与排队位次、取消、30 分钟超时与失败原因。
+  - **命令行 pdf2zh（回退）**：保留原有可执行文件调用方式（`--li` / `--lo` / `-t` / `--no-dual` 或 `--no-mono`），进程超时 30 分钟。
+- **服务参数**（插件按请求传给服务端，不改服务端配置）：服务地址、翻译引擎（默认 `pdf2zh_next`，可用 `pdf2zh` / `pdf2zh_next` / `wenyi`）、翻译服务（默认 `minimax`）、模型（默认 `DeepSeek-Flash`，即 MiniMax 开放平台提供的三方模型）、接口地址（默认 `https://api.minimax.cn/v1`）、推理强度（默认「不发送」`reasoning_effort`，可选 none/low/medium/high/xhigh/max）。
+- **密钥**：只填思源密钥库里的**变量名**（默认 `MINIMAX_API_KEY`），密钥值由你本人在思源「设置 → 密钥和变量」中保存；插件运行时通过 `getSecret` 读取，绝不写入设置 JSON、日志或 eventBus。服务端模式下密钥作为请求字段传给本机 8890 服务；命令行模式下只把显式列出的变量名对应的密钥传给子进程，未列出的 key/token/secret 类环境变量不会外传。
+- 已建笔记的文献可通过「更多」→「翻译 PDF」选择单语（mono）或双语对照（dual）；同一篇不会重复并发；译稿作为新的 Zotero 附件上传，原始 PDF 与笔记页不会被覆盖；上传失败会按版本前提清理本次新建的空附件；「取消此文献翻译」只取消当前条目，卸载插件会终止全部活动进程。
+- 翻译进度与失败原因显示在窗口左下角状态栏。
+
+### 8. 命令面板与各入口
+
+- 命令面板（`Shift+Alt+P`）输入 `zotero` 可见 15 条命令：插入文献引用、导出引用或当前文档、创建或打开 Note、打开 Zotero 文库、统一多页引用、导入文献、检索 / PDF 导入、检查 Zotero 连接、环境自检、重新播放使用引导、打开本篇 PDF、跳回 PDF 标注…、打开 Zotero 笔记设置、阅读统计、资源页；另有「撤销上一次引用操作」（`Ctrl+Alt+Z`）。
+- 同一个能力在多个位置可达：顶栏插件菜单、Dock 条目「更多」、文档树右键与编辑器块菜单（「插件」分组）、右键引用链接时的宿主链接菜单、编辑器斜杠命令（`/zotero`、`/znote`、`/zexport` 等）。完整「命令 × 入口」对照表见 [docs/entry-matrix.md](docs/entry-matrix.md)。
 
-- SiYuan 3.7.0 or later on Windows, macOS, or Linux desktop.
-- Zotero 10 or later.
-- Zotero must be running during import and synchronization.
-- Enable **Allow other applications on this computer to communicate with Zotero** in Zotero **Settings → Advanced**.
+### 9. 设置项
 
-Zotero 7, group libraries, mobile frontends, and the Zotero cloud Web API are not currently supported. Better BibTeX and debug-bridge are not required.
+设置对话框分为**基础 / 同步 / 写作 / 翻译 / 相关文献 / 高级**六个标签；切换标签不会自动保存，点「保存」才写入草稿。
 
-## Installation
+| 标签 | 设置项 | 说明 |
+| --- | --- | --- |
+| 基础 | 笔记存放笔记本 | 论文文档创建在该笔记本的 Zotero 根文档下 |
+| 基础 | 根文档名称 | 默认 `Zotero`；修改后已有论文笔记自动迁移，同名文档追加 itemKey 后缀 |
+| 基础 | 附件导入目录 | 相对思源 `data` 目录，默认 `assets/zotero`；按条目 key 分子目录，越界路径拒绝并回退 |
+| 基础 | 作者显示数量 | 超出部分以「等」省略，0 为不限制 |
+| 基础 | 测试 Zotero 连接 | 检查本地 Zotero 10+ 接口 |
+| 同步 | 启动时自动导入 | 启动时读取文库索引，不批量建文档 |
+| 同步 | 文库同步方式 | 增量同步（默认，按 Zotero 版本号只拉变化条目并识别删除）/ 全量同步 |
+| 同步 | 文库自动同步间隔（分钟） | 0 为关闭 |
+| 同步 | Note 自动回传间隔（分钟） | 只上传内容有变化的笔记；0 为关闭 |
+| 同步 | Kimi 研究导入队列 | 允许 Kimi Work 通过插件私有任务目录导入；可关闭 |
+| 同步 | 自动同步阅读进度 | 默认开启；从 Zotero 最近阅读页换算进度 |
+| 同步 | 进入「在读」/「已读」的进度阈值（%） | 默认 1 / 95；在读阈值不得大于已读阈值 |
+| 写作 | 引用样式 / 正文引用形式 | 数字式、作者-年份、叙述式 |
+| 写作 | 引用链接点击行为 | 仅信息卡（默认）/ Ctrl+点击才跳 / 始终跳 Zotero |
+| 写作 | 文末文献表标题 | 自动 / 不生成 / 可选值 / 任意文字 |
+| 写作 | 引用键格式 | 留空沿用 Zotero key；可用 `{author}{year}{title}` |
+| 写作 | 论文文档默认标签 | 多个标签英文逗号分隔，保存后补齐到全部论文文档 |
+| 写作 | 笔记页模板 / 论文首页模板 | 安全模板，占位符与 if/range 控制结构见上文 |
+| 翻译 | 翻译后端、服务地址、引擎、服务、模型、推理强度、接口地址、密钥名称 | 服务模式（默认 8890 + DeepSeek-Flash + 不发送 reasoning_effort） |
+| 翻译 | pdf2zh 可执行文件、翻译密钥名称 | 仅命令行后端使用 |
+| 翻译 | 源语言 / 目标语言 | 默认 en → zh；服务模式自动映射为 zh-CN |
+| 翻译 | 同时翻译篇数（1–8）/ 每篇请求并发数（1–128） | 并发与 qps |
+| 翻译 | 打开密钥和变量设置 | 跳到思源「设置 → 密钥和变量」 |
+| 相关文献 | 候选上限（默认 5）、相似度阈值（默认 1 起）、回写 Zotero related（默认关闭） | 见下文相关文献说明 |
+| 高级 | 检查失效绑定、环境自检、重新播放使用引导 | 全部按需触发，不做后台批量探测 |
 
-### Manual installation
+### 10. 引用、参考文献与导出
 
-1. Download `package.zip` from this repository's [Releases](https://github.com/bnoij/siyuan-plugin-zotero-notes/releases).
-2. Extract it into `data/plugins/siyuan-plugin-zotero-notes/` in your SiYuan workspace.
-3. Restart SiYuan and enable **Zotero Notes** under **Settings → Marketplace → Downloaded**.
+- 在编辑器中多选文献插入**数字式、作者-年份式或叙述式**引用，生成可刷新的文末参考文献；正文引用是带 `zotero://` 的链接，保留稳定 itemKey、引用形态 `f=` 与条目列表 `zkeys=`。
+- **左键点击**正文引用链接默认弹出**信息卡**（题名、作者 · 年份、期刊/会议等，以及「在 Zotero 中打开」「编辑此引用」「定位到文末条目」三个按钮）；`Ctrl`/`Cmd` + 左键在任何模式下都直接唤起 Zotero；三种点击模式可在设置里切换。PDF 跳转链接（`zotero://open-pdf/...`）与标注链接仍直接跳转。
+- **右键引用**（宿主链接菜单补项）可编辑这一处引用（增删文献）、切换形态、切换全局样式、定位到文末条目、刷新本篇引用、在 Zotero 中打开该链接。
+- 引用操作内置**撤销栈**（每篇文档 20 步，`Ctrl+Alt+Z`），补上内核写入无法被编辑器 `Ctrl+Z` 撤销的缺口。
+- 每条文献的上次渲染结果存入文档快照：条目在 Zotero 中被删或换机后，文末仍按快照显示并标注「该条目已不在 Zotero 文库中」。
+- 「统一多页引用」重排整棵文档树的引用编号，生成受管 `Reference` 子文档，并把被引文献加入 Zotero 的「【【Connected Documents】】→<文档 ID>」分类。
+- 导出支持 GB/T 7714、APA、IEEE、BibTeX/BibLaTeX、Typst、LaTeX 引用，以及 Markdown、Word、LaTeX 文档；导出为静态结果，不生成 Word 活域。
 
-The plugin is being submitted to the SiYuan bazaar. Until it is listed there, install it from the Releases archive as described above.
+### 11. 文献数据库、多文献库与一键入库
 
-## Usage
+- **文献数据库**：创建或打开思源原生数据库并同步已有论文文档，按论文文档 ID 绑定行，重复同步只更新不重复建行。
+- **多文献库与项目分组**：「文献库管理」可新建多个文献库并指定默认库；每个新库带「所属项目」「备注」两列（由你在数据库里维护，插件不回写）。条目「更多」→「移动到文献库」移动并清理旧库行。
+- **一键入库新文献**：列出基线之后新增（按 Zotero `dateAdded`）、且尚未在思源建笔记的文献，勾选并选目标库后一键建出论文页与 Note 并写入所选文献库；首次使用只记录基线，只有全部成功入库才推进基线。
 
-1. Open the plugin settings and select a destination notebook.
-2. Keep the default root document name `Zotero`, or choose another name (existing notes migrate to the new root automatically).
-3. Open the **Zotero Notes** Dock and refresh the library. This imports only the library index.
-4. Click **Create note** on an item to create:
-   - `Zotero/Paper title`: the plugin-managed metadata document;
-   - `Zotero/Paper title/Note`: your writable note document.
-5. Write in `Note`, click **Sync Note** in the button row below the item, review the Markdown preview, and confirm; or enable note auto-sync in the settings to upload changed notes automatically at the chosen interval.
-6. On the first sync, approve the write request in Zotero. Choose **Always Allow** if you want Zotero to remember the local authorization.
+### 12. 导入文献、外部检索与 PDF 识别
 
-Each item offers **Create/Open note**, **Refresh metadata**, **Sync Note**, **Import PDF annotations**, and **Select in Zotero**. Actions requiring an existing document stay disabled until it exists.
+- **导入文献**：支持 CSL-JSON 与 BibTeX 文件；重复条目默认跳过，也可选「合并（只补空字段）」或「仍创建副本」，失败条目单独列出原因。
+- **检索 / PDF 导入**：支持 DOI、arXiv、ISBN、PMID/PMCID、URL 与本地 PDF；识别结果先预览可编辑再创建。PDF 识别优先 XMP、其次有限文本流、文件名仅作低置信度兜底（不做 OCR）。
+- 外部元数据请求 15 秒超时；arXiv DOI 在 Crossref 缺失时回退 arXiv Atom。
 
-The top-bar plugin menu opens the multi-item citation selector and export dialog. Citation links keep stable itemKeys, bibliographies are formatted by the Zotero Local API, and refreshes update only plugin-marked bibliography blocks. Bibliographies and the PDF annotation section are managed regions rebuilt on refresh; do not write content there that you need to preserve. Exports are static output, not editable Zotero fields in Word; complex custom CSL in-text rules are not guaranteed to be reproduced exactly.
+### 13. 相关文献与互链
 
-## Citation workflow (0.6.0)
+- 论文首页与笔记页带「相关文献」受管区（刷新整块重建，块外手写内容不受影响）。候选来源可组合、可追溯：Zotero 关联（`related`）、手动关联、同篇引用、共同作者、共享关键词、共享分类；相似度命中数达到阈值才算候选。
+- 对话框可添加关联 / 移除关联（两侧论文页各写带内容哈希的「关联」块，手改过会报冲突不覆盖）、刷新相关文献；「回写 Zotero related」默认关闭，开启后带版本前提写回，失败只提示不回滚本地关联。
 
-- A citation is a link carrying the `zotero://` scheme: `[Author (2024)](zotero://select/library/items/KEY?f=author-date&zkeys=KEY)`. The `f=` parameter records the form of that site (`csl` for numeric, plus `author-date` and `narrative`), and `zkeys=` records every item cited there.
-- Right-clicking a citation opens the menu: edit the citation (add or remove items), switch the form, switch the global style, locate the entry in the bibliography, refresh the citations of this document, or open the plugin settings.
-- Numbers follow the order in which the citations first appear in the text. After removing a citation, run "refresh citations in this document" so the bibliography drops the entry as well.
-- The bibliography is a managed region like the PDF annotation section: it is rebuilt on refresh, so do not keep content there that you need to preserve.
-- When an item was deleted from Zotero or is missing on another machine, the bibliography falls back to the stored snapshot and marks the entry as "no longer in the Zotero library".
-- Kernel writes do not enter the editor undo stack. Use "Undo the last citation operation" in the command palette, or `Ctrl+Alt+Z`, to step back through citation changes (20 steps kept per document).
+### 14. Agent Actions、研究导入队列与事件
 
-## Interaction and recovery (0.5.1)
+- 对外提供 `ensure_papers`、`write_documents`、`refresh_library`、`translate_paper` 四个 Agent 能力（通过宿主 `addAgentCapability` 注册，注册失败不影响插件启动）；`write_documents` 支持 `report` / `overwrite` 冲突策略与 `expectedHash`。
+- eventBus `GetFromPool` 每次最多返回 200 条简要文献并单独给出 `total`；`Refresh` 触发文库刷新；卸载时清理监听与翻译任务。
+- Kimi Work 可通过插件私有任务目录 `jobs/pending/` 提交任务，插件每 2 秒领取并写入 `completed/` 或 `failed/`；任务文件不含 Zotero 写入密钥。
 
-- In the editor, use `/zotero` to insert a citation, `/znote` to create or open a paper Note, and `/zexport` to export. The top-bar menu, command palette, document-title menu, and document-tree menu expose the same workflows.
-- When a Note is missing, opening the item shows a recovery dialog. Rebuild the Note, claim an exact-path Note not owned by another item, or open only the paper page. Claiming preserves existing content and never changes the Zotero child note.
-- When a paper page is missing, explicitly confirm rebuilding it with a new Note. An ordinary same-title document is claimed only after confirmation; documents bound to another item are never rebound. Deleted content cannot be restored by the plugin.
-- **Advanced → Check broken bindings** inspects only on demand and opens the recovery flow for each issue; no background binding scan runs.
-- Settings are grouped into Basic, Sync, Writing, Translation, and Advanced. Switching tabs does not save. Translation now exposes per-document request concurrency.
-- The Dock keeps one primary action and moves secondary operations into **More**. Settings and dialogs use scrolling content, persistent actions, and single-column fields in narrow containers.
+### 15. 恢复与生命周期
 
-Version 0.6.9 fixes a regression that came with the status indicators: while the Note sync preview was open, the plugin held the operation queue for as long as the dialog stayed open, so the paper database, one-click intake and every other queued action stalled until the preview was closed. Exporting and converting the Note still run in the queue, and the write is queued again when you confirm, but the dialog itself no longer blocks other work.
+- Note 或论文页丢失时，打开条目会弹出恢复对话框：重建、认领同路径且未被其他文献绑定的 Note，或仅打开论文页；属于其他文献的文档绝不换绑。
+- 写入授权首次回写时在 Zotero 弹窗中允许（可选「始终允许」）；多窗口场景有绑定合并与文档创建锁（缺失 Web Locks 时由进程内互斥队列兜底）。
 
-Version 0.6.8 fixes two problems in one-click intake: importing into a non-default library now records that library on the binding (it previously kept the default, so later syncs wrote the row back into the default library), and the baseline no longer advances when an item fails to import, so failed papers are offered again next time.
+---
 
-Version 0.6.7 adds one-click intake of new papers: items saved with the Zotero Connector land in Zotero first, and the new "Import new papers" command then lists the papers added since the last baseline that have no SiYuan note yet, so you can create their paper documents and Notes in one click and file them into the chosen library. The first run only records a baseline, and "new" is decided by Zotero's `dateAdded`, so editing an old item never shows up as new.
+## 安装与前置条件
 
-Version 0.6.6 adds multiple paper libraries and project grouping: create several libraries and pick a default one from the new paper library manager; every new library gets a Project and a Note column in addition to the metadata columns (both are yours to edit, the plugin never overwrites them); the item overflow menu gains "Move to library", which also removes the row from the previous library. Existing libraries are left untouched.
+### 环境要求
 
-Version 0.6.5 fixes four real defects in the write path, all found while verifying against a live Zotero library: import failures were overwritten by the empty parse-error list, so failures were neither counted nor explained; creating an item no longer discards the rejection reason Zotero returns; creators are no longer sent with both `name` and `firstName`/`lastName`, which Zotero rejects outright and which made every import fail; and failed merges of duplicate items are now counted and reported. The import dialog now lists the failure reasons.
+- **思源笔记 3.7.0 或更高版本**，Windows / macOS / Linux 桌面端（`desktop` / `desktop-window` 前端）。
+- **Zotero 10 或更高版本**；导入、回写、编辑、删除、附件导入时 Zotero 必须正在运行。
+- 在 Zotero 的**设置 → 高级**中开启**「允许此计算机上的其他应用与 Zotero 通信」**；首次回写时在 Zotero 的本地 API 授权对话框里允许（可选「始终允许」）。
+- **pdf2zh 翻译服务（可选）**：使用服务后端时，先在本机启动 Zotero PDF2zh Server，默认地址 `http://127.0.0.1:8890`（`/health` 返回 `status: ok`）；也可改用命令行 pdf2zh。
+- 密钥由用户本人填写在**思源 设置 → 密钥和变量**中（例如 `MINIMAX_API_KEY`），插件设置里只填变量名。
 
-Version 0.6.4 adds status indicators and motion to the Dock: the status line shows a ready, loading, success or error indicator, the refresh button spins while syncing, and item actions show an in-progress state and then report the real outcome (success, failure, or cleared when cancelled or nothing happened); dialogs get an entrance transition, and all motion degrades when the system asks for reduced motion. It also fixes soft failures such as "no notebook selected" and "no PDF annotations" being reported as success.
+目前不支持 Zotero 7、群组文库、移动端和 Zotero 云端 Web API；不需要安装 Better BibTeX 或 debug-bridge。
 
-Version 0.6.3 fixes the Dock item overflow menu never appearing: SiYuan closes the current menu and clears its items later in the same click event, so building the menu synchronously inside the click handler removed it immediately; the plugin now defers creating, populating and opening the menu until the event has finished dispatching.
+### 手动安装
 
-Version 0.6.2 fixes two blocking defects found on SiYuan 3.8.12: agent actions now register through the host `addAgentCapability` API (the previous `addAgentAction` call does not exist in the host and aborted `onload`, leaving auto-sync and the citation undo stack uninitialised), and a failed capability registration can no longer break plugin startup; the library-refresh completion notice now uses the real item count (it previously referenced an undefined variable and surfaced an error in the status bar).
+1. 在 [Releases](https://github.com/bnoij/siyuan-plugin-zotero-notes/releases) 下载最新版本的 `package.zip`。
+2. 解压到思源工作空间的 `data/plugins/siyuan-plugin-zotero-notes/`（应直接看到 `plugin.json`、`index.js`、`index.css`、`i18n/` 等）。
+3. 重启思源或重载界面，在**设置 → 集市 → 已下载**中启用「Zotero 笔记」。
+4. 左侧 Dock 出现「Zotero 笔记」图标即可开始使用。
 
-Version 0.6.1 adds three stability fixes: the document-creation lock falls back to an in-process mutex where Web Locks are unavailable, so recovering the same Note concurrently creates it once; the translation queue wait no longer uses an `unref` timer, so the timeout path settles reliably; and the operation queue is initialized lazily, so saving a settings draft before startup finishes no longer throws.
+> 当前尚未上架思源集市，请从 Releases 的 `package.zip` 安装。
 
-## Synchronization and conversion
+---
 
-Synchronization is **SiYuan `Note` → Zotero child note**, not real-time two-way sync.
+## 图文使用教程
 
-SiYuan first exports standard Markdown and then converts it with Lute. Kramdown block attributes and `.sy` JSON are never sent to Zotero. Headings, lists, quotes, code, tables, and links use SiYuan's converter. Scripts, iframes, event handlers, and unsafe URLs are removed before writing.
+以下截图均来自已核对的验收环境，使用演示数据（模拟 Zotero 文库），不含任何真实文献内容。
 
-Local PNG, JPEG, GIF, and WebP images are embedded into the Zotero note. Each image is limited to 5 MiB, with a 20 MiB total per sync. Missing or oversized images are removed and reported in the preview.
+### 步骤 1：选择笔记本并保存基础设置
 
-Zotero stores native notes as rich-text HTML; Markdown is the interchange format shown in the preview. If the Zotero note changes before a sync, the plugin reports a conflict instead of automatically overwriting it. Removing an item from Zotero never deletes its SiYuan documents.
+打开插件设置（顶栏插件图标 → 设置），在「基础」标签选择「笔记存放笔记本」，按需修改根文档名称与「附件导入目录」（默认 `assets/zotero`），点「保存」。论文文档会创建在所选笔记本的 `Zotero` 根文档下。
 
-Write personal content in `Note`; the paper document is maintained by the plugin. Reserved path characters in titles are replaced, and distinct same-title items receive an itemKey suffix.
+![基础设置](docs/images/settings-basic.jpg)
 
-## Privacy and data safety
+### 步骤 2：刷新文库，认识 Dock 分类树
 
-Zotero traffic stays on `127.0.0.1:23119`. Settings, the library cache, document bindings, and remembered local write keys use SiYuan's private plugin storage. They are excluded from the release package and are not logged. Uninstalling the plugin does not delete paper documents or Zotero items. Your pdf2zh model provider is configured separately and may receive PDF content; review its privacy policy before translating.
+点开左侧 Dock 的「Zotero 笔记」图标，点工具栏右侧的刷新按钮。状态行会显示加载圈 → 成功 → 就绪与文献数量。Dock 保留 Zotero 的分类层级，点分类名展开其中的文献，折叠的分类不会渲染条目。
 
-Even with these safeguards, maintain independent backups while the plugin is in internal testing.
+![Dock 分类与论文首页](docs/images/dock-overview.jpg)
 
-## Translation and advanced workflows (0.5.0)
+### 步骤 3：搜索与状态筛选
 
-Translation is optional. Install and configure a compatible pdf2zh yourself, then set its executable path, source/target languages, and 1–8 concurrent jobs in the plugin settings. The plugin does not install pdf2zh or deploy a model service. Items with paper notes offer **Translate** with mono or dual output. Translated files are written beside the source PDF and uploaded as new attachments; the original PDF and `Note` are never overwritten, and the same item cannot run twice concurrently.
+在顶部搜索框输入题名、作者、年份或标签关键词；右侧下拉按阅读状态过滤（全部 / 未读 / 在读 / 已读 / 搁置 / 未设置）。过滤时状态行显示「可见数 / 总数」。
 
-When a model secret is needed, store it in SiYuan **Settings → Secrets and Variables**, then list only its environment variable name under **Translation secret names** (for example, `OPENAI_API_KEY`; separate names with commas). Only names are persisted in plugin settings. Values are read at runtime with `getSecret` and are never written to settings, logs, or eventBus payloads. Unlisted key/token/secret-like environment variables are not forwarded to the process.
+![搜索与状态筛选](docs/images/dock-search.jpg)
 
-**Cancel this translation** affects only the selected item; unloading the plugin stops scheduling and terminates every active process. Processes time out after 30 minutes, and Agent queue waits time out after 31 minutes. A failed upload deletes the newly created empty attachment with a version precondition; completed outputs are not deleted when another task fails. Automated tests use a stub CLI to verify real process creation, mono/dual outputs, nonzero exits, cancellation, and recovery. They do not establish that a particular pdf2zh release or translation model has passed real-engine validation.
+### 步骤 4：单选条目并使用底部三按钮
 
-The top-bar **Connected citations** action uses the active top-level document as its root, orders documents by path, renumbers their citations, and rebuilds a managed `Reference` child document. Do not write manual content in that document or its bibliography. The action then synchronizes `【【Connected Documents】】→ rootDocumentID`, adding only missing memberships and preserving all other collections. Missing Zotero keys are reported explicitly, and a database-version change triggers one refresh and retry.
+点击条目选中它（单选，整行高亮）。底部三个按钮「打开首页」「打开笔记」「更多」全部作用于选中的这一条；未选中时三个按钮禁用。条目行上可以直接看到阅读状态徽标、进度条与百分比。
 
-Agent Actions are `ensure_papers`, `write_documents`, `refresh_library`, and `translate_paper`. Document conflict policies are `report` and `overwrite`; translation failures return the job error. The eventBus `GetFromPool` event returns at most 200 compact items and reports the full count separately as `total`; `Refresh` triggers a library refresh. Translation tasks and event listeners are cleaned up on unload.
+![单选条目与底部三按钮](docs/images/dock-three-buttons.jpg)
 
-## Templates, database, and import enhancements (0.4.0)
+### 步骤 5：展开「更多」菜单
 
-The **initial Note template** setting applies only to newly created Notes. Supported fields are `title`, `authors`, `year`, `journal`, `DOI`, `abstract`, `tags`, `noteLink`, and `itemKey`, plus `if`/`range` controls. Property chains and JavaScript evaluation are not supported. Existing Notes are never overwritten by template or metadata refreshes.
+点底部「更多」打开当前条目的完整操作菜单：资源页、刷新元数据、回传 Note、导入 PDF 标注、导入附件到思源、在 Zotero 中打开 PDF、跳回 PDF 标注…、翻译 PDF、移动到文献库、设置阅读状态…、编辑条目…、相关文献…、在 Zotero 中选中、删除条目…。
 
-The top-bar **Paper database** action creates or opens a native database and synchronizes existing paper documents. Rows bind title, authors, year, journal, DOI, tags, and URL by paper document ID; repeat sync updates rather than duplicates or deletes rows.
+![条目「更多」菜单](docs/images/dock-more-menu.jpg)
 
-**Import papers** accepts CSL-JSON and BibTeX files. **Retrieve / PDF import** accepts DOI, arXiv, ISBN, PMID/PMCID, URLs, and local PDFs. Results are previewed and editable before creation. Duplicates are skipped by default; selecting **Create duplicate** creates a real new item. Per-entry failures are reported without blocking valid imports.
+### 步骤 6：打开论文首页
 
-PDF recognition uses XMP first, limited text streams second, and filenames only as low-confidence fallbacks. Review low-confidence results manually. Image-only PDFs do not receive OCR. arXiv DOIs missing from Crossref fall back to the arXiv Atom API. External metadata requests time out after 15 seconds.
+点「打开首页」查看插件维护的论文首页：顶部是「刷新 · 编辑条目 · Note · 更新于…」，下面是元数据表（含附件数量与已导入数量、翻译状态、阅读状态与进度）、摘要、标签和附件表。打开首页时会自动从 Zotero 刷新。
 
-## Kimi research workflow import (0.2.0)
+![论文首页与论文元数据](docs/images/homepage-overview.jpg)
 
-The plugin exposes two generic operations: `ensure_papers` ensures that Zotero items, paper documents, `Note` documents, and bindings exist; `write_documents` writes caller-provided Markdown unchanged. Kimi Work remains responsible for recommendations, candidate deduplication, report/analysis content, and conflict policy. The plugin does not generate daily reports or overwrite conflicts on its own.
+### 步骤 7：撰写笔记页并回传 Note
 
-Kimi Work submits jobs through `/api/file/putFile` under `data/storage/petal/siyuan-plugin-zotero-notes/jobs/pending/`. The plugin claims jobs every 2 seconds and writes results through `processing/` into `completed/` or `failed/`. Disable **Kimi research import queue** in the settings to turn off this channel. Job files never contain the Zotero write key.
+点「打开笔记」进入笔记页，用 Markdown 正常撰写。写完后在「更多」菜单点「回传 Note」，预览对话框会显示实际将上传的渲染效果，并逐项列出上传后可能丢失的格式（如数学公式、任务列表、高亮等）；确认后写入该条目的 Zotero 子笔记，重复回传更新同一篇子笔记。Zotero 侧期间被改动时会报告冲突并停止，不覆盖。
 
-`write_documents` checks `expectedHash` before writing. A changed document returns `conflict` unless the caller explicitly sets `onConflict: "overwrite"`. `custom-research-content-hash` stores the normalized hash after import. The existing `custom-zotero-server-id`, `custom-zotero-item-key`, `custom-zotero-note-doc-id`, and `custom-zotero-note-key` attributes remain the source of truth for item binding and Note synchronization.
+![笔记页内容](docs/images/note-page.jpg)
 
-Background imports reuse `createOrOpenExclusive({openTab:false})`, producing the same `Zotero/Paper title/Note` structure as manual creation. AI analysis written into `Note` can therefore use the existing preview, sync, and auto-sync features.
+### 步骤 8：自定义论文首页模板
 
-Every `ensure_papers` run first ensures that the personal library has a `daily` collection, creating it when absent. New items are assigned immediately; existing items missing the collection are updated with PATCH without duplication or removing their other collections.
+在设置 → 写作的「论文首页模板」中按自己的习惯组合占位符与循环（例如只保留元数据表与附件表、加上阅读状态），保存后重新打开或刷新首页即可看到新布局。未知占位符会安全留空，已有笔记页不会被模板改写。
 
-## Development
+![自定义模板后的首页](docs/images/homepage-template.jpg)
 
-The plugin is directly loadable CommonJS with no npm dependencies and no build step. Runtime files are located at the repository root.
+### 步骤 9：导入附件到思源并核对附件台账
 
-A release archive mirrors the repository layout: `plugin.json`, `index.js`, `index.css`, `i18n/`, both README files, `icon.png`, `preview.png`, `LICENSE`, `package.json`, and the `tests/` suite at its root.
+在「更多」菜单或资源页点「导入附件到思源」，附件会按条目 key 复制到 `data/assets/zotero/<条目 key>/`，结果提示「新增或更新 X，未变化 Y，失败 Z → 目录」。回到论文首页的附件表即可核对：文件名、大小、页数、状态（已导入 / 未导入、译稿）、Zotero 的「打开 / 选中」链接和思源侧的「打开」链接。重复导入会跳过未变化文件。
 
-### Automated checks
+![论文首页的附件与同步状态表](docs/images/attachment-table.jpg)
 
-With Node.js 22 or later, run `npm test` for lifecycle and multi-window regressions, or `npm run check` for both syntax and tests. The tests cover startup persistence, unchanged-cache writes, `onDataChanged`, background imports, cross-window binding merges, origin-wide document-creation locks, and the citation interaction (right-click actions, renumbering, snapshot fallback, undo). The `tests/` suite ships with the archive so the checks can be reproduced from the downloaded package; the plugin never loads those files at runtime.
+### 步骤 10：设置阅读状态与进度
 
-### Development notes
+在「更多」菜单点「设置阅读状态…」，选择状态（未读 / 在读 / 已读 / 搁置）并拖动或输入 0–100% 进度后保存。只改状态时「已读」自动补 100%、「未读」自动补 0%；显式填写进度时以进度为准。保存后 Dock 徽标与首页元数据同步更新。
 
-[docs/development-lessons.zh_CN.md](docs/development-lessons.zh_CN.md) records the engineering lessons accumulated across the 0.1.x–0.5.x cycles: reproducing issues from real exported data before changing code, verifying external API parameters against official docs, the incremental-sync approach for Zotero, the export sanitising layer, rendered previews with explicit format-loss warnings, in-process locking fallbacks, and the per-release delivery checklist (version bump, tests, repackage, reload in SiYuan, commit and push).
+![阅读状态对话框](docs/images/reading-status-dialog.jpg)
 
-## Feedback
+### 步骤 11：开启阅读进度自动同步
 
-Please use [GitHub Issues](https://github.com/bnoij/siyuan-plugin-zotero-notes/issues) for bug reports and suggestions. Include your SiYuan and Zotero versions, reproduction steps, expected behavior, and actual behavior. Do not attach private library data, API keys, or authorization tokens.
+在设置 → 同步中确认「自动同步阅读进度」已开启，并按需调整两个阈值（默认 1% 进入在读、95% 进入已读）。之后打开论文首页、打开笔记页或刷新 Dock 时，插件会从 Zotero 读取最近阅读页并换算百分比，自动更新状态与进度；Zotero 不可达或没有可靠进度时保持原值。在资源页勾选多篇文献后点「设置阅读状态…」可一次批量修改。
 
-## References
+![自动同步阅读进度设置](docs/images/settings-reading-sync.jpg)
+
+![资源页批量设置阅读状态](docs/images/batch-reading-dialog.jpg)
+
+### 步骤 12：编辑 Zotero 条目
+
+在「更多」菜单点「编辑条目…」或点论文首页里的「编辑条目」，修改字段后点「保存」。插件只提交改动过的字段并带上版本前提；保存成功会刷新首页并更新本地缓存。若 Zotero 侧在此期间被改动，会显示「Zotero 侧条目已被修改」横幅，提供「重新加载最新数据」或「保留我的修改」，不会自动覆盖。
+
+![编辑 Zotero 条目对话框](docs/images/item-edit-dialog.jpg)
+
+### 步骤 13：批量 / 单个永久删除条目（强二次确认）
+
+在资源页选中条目（或 Dock 单个条目）后点「删除条目…」。对话框会醒目提示：Zotero 本地删除是**永久删除，不进入回收站**，会连带删除 Zotero 侧附件与子条目，思源里的论文首页与笔记页保留但会在首页标注「Zotero 条目已删除」。必须同时：勾选确认框 + 逐字输入确认短语（单个条目输入题目标题，批量输入「永久删除 N 个条目」），「永久删除」按钮才可用。遇到版本冲突（HTTP 412）时提示「请取消后重新打开并确认最新版本」，按钮保持禁用。
+
+![批量删除的二次确认对话框](docs/images/item-delete-confirm.jpg)
+
+### 步骤 14：资源页三栏与批量操作
+
+Dock「更多」→「资源页」，或命令面板「Zotero 笔记: 资源页」打开。资源页分「条目 / 附件 / 笔记」三个标签，每个标签支持搜索（条目）、阅读状态筛选、勾选/全选/清空与对应的批量操作，执行时显示进度条与成功 / 跳过 / 失败汇总。
+
+![资源页：条目](docs/images/resource-items.jpg)
+
+![资源页：附件](docs/images/resource-attachments.jpg)
+
+![资源页：笔记](docs/images/resource-notes.jpg)
+
+### 步骤 15：从命令面板进入
+
+按 `Shift+Alt+P` 打开命令面板，输入 `zotero` 即可看到插件的 15 条命令（含「资源页」「阅读统计」「打开本篇 PDF」「跳回 PDF 标注…」等）。
+
+![命令面板中的插件命令](docs/images/command-palette.jpg)
+
+### 步骤 16：配置 pdf2zh 翻译
+
+在设置 → 翻译选择翻译后端：默认「Zotero PDF2zh Server（本机 8890）」，按需填写服务地址、翻译引擎（默认 `pdf2zh_next`）、翻译服务（默认 `minimax`）、模型（默认 `DeepSeek-Flash`）、接口地址（默认 `https://api.minimax.cn/v1`）与推理强度（默认不发送）；密钥只填思源密钥库里的变量名（默认 `MINIMAX_API_KEY`），密钥值由你本人在思源「设置 → 密钥和变量」中填写。保存后，在文献「更多」菜单点「翻译 PDF」选择单语或双语，失败原因与进度会显示在左下角状态栏。
+
+![翻译设置](docs/images/settings-translation.jpg)
+
+---
+
+## 同步与转换规则
+
+- 同步方向为**思源笔记页 → Zotero 条目子笔记**，不是实时双向同步。
+- 思源侧先用内核导出标准 Markdown，再用 Lute 转为 HTML；不会把 Kramdown 块属性或 `.sy` JSON 写入 Zotero；写入前移除脚本、iframe、事件属性与危险 URL。
+- 本地 PNG / JPEG / GIF / WebP 图片会内嵌进 Zotero 笔记：单张上限 5 MiB、单次回传总量 20 MiB，缺失或超限的图片会被移除并在预览中警告。
+- Zotero 笔记在回写前被改动 → 报告版本冲突，不覆盖；条目在 Zotero 被删除不会删除思源文档。
+- 个人内容请写在笔记页；论文首页由插件维护（首页里的受管区块刷新时会重建）。
+
+## 隐私与数据安全
+
+- Zotero 读写只访问本机 `127.0.0.1:23119`；翻译服务只访问你在设置里填写并主动启用的本机/模型服务地址。
+- 设置、文库缓存、文档绑定、阅读状态缓存、附件台账与关联记录保存在思源插件私有存储（`data/storage/petal/siyuan-plugin-zotero-notes/`），不随发布包分发，也不写入日志。
+- 密钥只保存在思源密钥库，插件只记录变量名并按需读取；不会写入设置 JSON、日志或 eventBus 负载。
+- 卸载插件不会删除思源中的论文文档，也不会删除 Zotero 条目。
+- 使用 pdf2zh 翻译时，PDF 内容会发送给你配置的模型服务，请先确认其隐私政策。
+- 内部测试阶段仍建议保留思源工作空间与 Zotero 数据的独立备份。
+
+---
+
+## 常见问题与已知限制
+
+### 常见问题
+
+- **Dock 显示 0 篇文献**：确认 Zotero 正在运行且已在 Zotero 设置 → 高级开启本地通信，然后点刷新。
+- **提示「请先在插件设置中选择笔记本」**：先按教程步骤 1 选择笔记本并保存。
+- **「更多」里的刷新元数据、回传 Note 等是灰的**：这些操作需要已有绑定的论文首页 / 笔记页；先点「打开笔记」创建或打开。
+- **回传提示冲突**：Zotero 侧子笔记已被改动，处理后重试。
+- **阅读状态一直显示「未设置」**：状态以论文首页文档属性为准；未绑定首页时先存在插件缓存，建页后自动补写；自动同步需要 Zotero 正在运行且 PDF 附件有可靠阅读页记录。
+- **统计面板打开很慢**：附件口径默认读本地缓存，只发两次 `limit=1` 计数请求；缓存不完整时会自动退回逐页拉取，点一次「刷新文库」即可补齐。
+- **找不到导出的统计 CSV**：落点在 `/data/storage/petal/siyuan-plugin-zotero-notes/exports/`，导出后面板与提示条会显示完整路径。
+- **「相关文献」或「PDF 标注」里的内容不见了**：这些是受管区，刷新时整块重建；需要保留的内容请写在受管区之外。
+- **翻译失败**：先确认 8890 服务已启动（`/health` 正常）、思源密钥库中存在设置里填写的密钥变量名、模型与接口地址正确。
+
+### 已知限制（如实说明）
+
+1. **Zotero 本地删除是永久删除，不进回收站**：插件的删除功能调用 Zotero 本地 DELETE，条目及其附件、子条目会立即被永久移除，无法从 Zotero 回收站恢复；思源侧的论文首页与笔记页会保留，但被删条目的本地 Zotero 数据无法找回。请在确认框中逐字核对标题后再执行，并保持 Zotero 数据备份。
+2. **桌面 Electron 版尚未做真实点击验收**：本版本的界面核对与截图来自思源桌面主窗口中的实际运行界面与自动化测试；面向思源桌面 Electron 独立窗口（`desktop-window` 前端）的全链路真实点击验收尚未完成，部分入口（例如在真实客户端里逐项点击附件导入、附件表大小/页数两列、编辑与删除对话框）仍建议你本人实际点一遍确认。
+3. **批量删除遇版本冲突后的再次确认与提示文案不完全一致**：遇到版本冲突（HTTP 412）时会提示「请取消后重新打开并确认最新版本」并禁用确认按钮；但在批量删除出现部分失败、且失败原因不是 412（例如网络或 Zotero 拒绝）时，对话框会保留失败条目并允许在未重新打开的情况下再次勾选并输入确认短语再次确认，与「请取消后重新打开」的严格口径不一致。稳妥做法是：任何一次删除失败后都点「取消」，刷新文库并核对最新条目，再重新打开删除对话框。
+4. **密钥由用户本人填写**：插件不会索取、代填或保存任何密钥值；模型密钥请你自己在思源「设置 → 密钥和变量」中录入，插件设置里只填写变量名。使用服务模式时密钥会随请求发送到本机 8890 服务，由该服务转发给你配置的模型接口。
+
+### 其他限制
+
+- 不支持 Zotero 7、群组文库、移动端与 Zotero 云端 Web API；OCR 不支持（扫描版 PDF 识别置信度低）。
+- 导出结果为静态内容，不生成 Word 活域；复杂自定义 CSL 的正文规则不保证完全复现。
+- 参考文献与「PDF 标注」「相关文献」均为插件受管区域，刷新会重建。
+- 自动化测试使用替身 CLI 与模拟接口验证翻译流程与写入链路，不代表特定 pdf2zh 版本或具体模型已经过真实引擎验收。
+
+---
+
+## 更新日志
+
+完整历史见 [CHANGELOG.md](CHANGELOG.md)。
+
+### 0.7.0（当前版本）
+
+- **Dock 三按钮与单选列表**：底部固定「打开首页 / 打开笔记 / 更多」三个按钮，列表改为单选高亮；「更多」菜单集中 14 项条目级操作，并新增「编辑条目…」「删除条目…」「资源页」。
+- **论文首页、笔记页与自定义模板**：论文首页支持默认模板与自定义模板（元数据表、附件表、阅读状态、刷新/编辑入口等占位符与循环），笔记页模板支持占位符、标签循环与条件块；打开首页自动刷新，未知占位符安全留空。
+- **附件导入思源与导入台账**：按条目 key 将 Zotero 文件附件导入 `data/assets/zotero/`，台账记录哈希与资源路径，实现未变化跳过、更新覆盖、缺失补回；译稿随附件一起进入思源；首页附件表显示大小、页数、导入状态与双向链接。
+- **阅读状态与阅读进度自动同步**：维护阅读状态（未读/在读/已读/搁置）与 0–100% 进度并写入论文页文档属性；新增自动同步开关与在读/已读阈值，按 Zotero 最近阅读页换算进度，不可靠时保持原值；资源页支持批量设置。
+- **条目编辑与删除**：新增编辑条目对话框（按条目类型展示 Zotero 字段、PATCH 仅提交改动字段、带版本前提、412 冲突横幅与重新加载/保留修改）；新增永久删除对话框（强二次确认：警示 + 勾选 + 逐字输入标题或「永久删除 N 个条目」；412 时禁用确认；批量部分失败保留失败条目并汇报结果；思源文档保留并在首页标注「Zotero 条目已删除」）。
+- **资源页**：新增「条目 / 附件 / 笔记」三栏资源页，支持搜索、状态筛选、全选/清空、批量导入附件、批量打开首页/笔记、批量刷新元数据、批量设置阅读状态、批量删除，带进度条与成功/跳过/失败汇总。
+- **pdf2zh 8890 服务链路与模型配置**：翻译后端新增「Zotero PDF2zh Server（本机 8890）」，支持健康检查、异步提交、轮询进度与排队位次、取消、超时与译文下载；模型默认 DeepSeek-Flash，默认不发送 `reasoning_effort`（可在设置中选择），密钥仅存思源密钥库并只填变量名；原命令行后端保留为回退。
+- **命令面板与入口一致性**：命令面板提供 15 条插件命令（含新增「资源页」），顶栏菜单、Dock「更多」、文档树右键、编辑器块菜单、链接右键菜单与斜杠命令同步补齐并统一走 i18n。
+- **相关文献、统计与引用链接体验**：相关文献补「移除关联」入口与回写冲突提示；引用链接左键信息卡与三种点击模式；阅读统计面板与 CSV 导出在真实界面核对。
+- **文档与发布**：重写 README（功能特性、图文教程、设置项表、常见问题与已知限制），新增 `docs/images/` 验收截图与 `CHANGELOG.md`，重新打包 `package.zip` 并发布 GitHub Release。
+
+### 0.6.9
+
+- 修复打开「回传预览」期间占用操作队列、导致文献数据库、一键入库等排队操作卡住的问题；导出与转换仍在队列中串行执行，确认后的写入重新入队。
+
+### 0.6.7 – 0.6.8
+
+- 新增「一键入库新文献」；修复入库到非默认文献库时绑定仍记录默认库，以及条目失败时基线直接推进的问题。
+
+### 0.6.6
+
+- 新增多文献库与项目分组（「所属项目」「备注」两列、默认库、「移动到文献库」）。
+
+### 0.6.1 – 0.6.5
+
+- 修复写入链路四处真实缺陷（失败原因被覆盖、创建条目拒绝原因丢失、作者字段冲突、合并失败未计数）；Agent Action 改用宿主 `addAgentCapability` 注册；Dock 增加状态指示与动效；修复 Dock 条目「更多」菜单不出现；补充文档创建锁、翻译队列等待与操作队列懒初始化。
+
+---
+
+## 开发
+
+本项目直接交付可加载的 CommonJS `index.js`，无 npm 依赖、无需构建，运行文件位于仓库根目录。
+
+- 发布包共十个条目：`plugin.json`、`index.js`、`index.css`、`i18n/en.json`、`i18n/zh_CN.json`、`README.md`、`README_zh_CN.md`、`icon.png`、`preview.png`、`LICENSE`；不包含 `package.json`、`tests/` 与文档截图。
+- 使用 Node.js 22+ 运行 `npm test` 或 `npm run check`（语法检查 + 全部测试）。测试套件只存在于仓库，不随发布包分发，插件运行时不会加载这些文件。
+- 文档：用户手册 [docs/manual/README.md](docs/manual/README.md)、入口矩阵 [docs/entry-matrix.md](docs/entry-matrix.md)、开发经验 [docs/development-lessons.zh_CN.md](docs/development-lessons.zh_CN.md)。
+
+## 反馈
+
+请通过 [GitHub Issues](https://github.com/bnoij/siyuan-plugin-zotero-notes/issues) 提交问题与建议，并附上思源与 Zotero 版本、复现步骤、预期结果和实际结果。请勿提交私人文库数据、API Key 或授权令牌。
+
+## 参考
 
 - [Zotero Local API](https://www.zotero.org/support/dev/web_api/v3/local_api)
 - [SiYuan API](https://github.com/siyuan-note/siyuan/blob/master/API.md)
 - [SiYuan Plugin Sample](https://github.com/siyuan-note/plugin-sample)
 
-## License
+## 许可证
 
-This project is licensed under the [GNU Affero General Public License v3.0](LICENSE).
+本项目采用 [GNU Affero General Public License v3.0](LICENSE) 发布。

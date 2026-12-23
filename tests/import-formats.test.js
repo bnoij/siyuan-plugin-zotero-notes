@@ -113,6 +113,56 @@ test("createResearchItem reports the reason Zotero rejected the item", async () 
     );
 });
 
+test("createResearchItem retries with journalArticle when Zotero rejects the item type per item", async () => {
+    const plugin = makePlugin();
+    plugin.withWriteKey = async (operation) => operation("KEY");
+    const bodies = [];
+    let call = 0;
+    plugin.zoteroRequest = async (path, options) => {
+        bodies.push(options.body[0]);
+        call += 1;
+        if (call === 1) {
+            return {
+                data: { successful: {}, failed: { "0": { code: 400, message: "Invalid itemType preprint" } } },
+                response: new Headers(),
+                serverID: "server"
+            };
+        }
+        return {
+            data: { successful: { "0": { key: "NEWKEY1", data: { key: "NEWKEY1", itemType: "journalArticle" } } }, failed: {} },
+            response: new Headers(),
+            serverID: "server"
+        };
+    };
+
+    const created = await plugin.createResearchItem({ title: "Paper", creators: [], tags: [] }, "");
+
+    assert.equal(created.key, "NEWKEY1");
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[0].itemType, "preprint");
+    assert.equal(bodies[1].itemType, "journalArticle");
+});
+
+test("createResearchItem does not retry when Zotero rejects the item for another reason", async () => {
+    const plugin = makePlugin();
+    plugin.withWriteKey = async (operation) => operation("KEY");
+    let calls = 0;
+    plugin.zoteroRequest = async () => {
+        calls += 1;
+        return {
+            data: { successful: {}, failed: { "0": { code: 400, message: "Creator data cannot contain both 'name' and 'firstName'/'lastName' properties" } } },
+            response: new Headers(),
+            serverID: "server"
+        };
+    };
+
+    await assert.rejects(
+        () => plugin.createResearchItem({ title: "Paper", creators: [], tags: [] }, ""),
+        /Creator data cannot contain both/
+    );
+    assert.equal(calls, 1);
+});
+
 test("parseImportData rejects malformed content without losing valid entries", () => {
     const plugin = makePlugin();
     const result = plugin.parseImportData(`[{"type":"article-journal","title":"Paper","author":[]}]`);

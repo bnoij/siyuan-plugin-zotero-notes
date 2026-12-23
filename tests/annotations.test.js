@@ -10,7 +10,8 @@ test("annotationMarkdown includes highlight, comment, page, and Zotero deep link
         data: {
             annotationText: "Highlighted text",
             annotationComment: "My comment",
-            pageLabel: "7"
+            pageLabel: "7",
+            position: { pageIndex: 6 }
         }
     }]);
     assert.match(markdown, /Highlighted text/);
@@ -56,4 +57,40 @@ test("importAnnotations without annotations does not write Note", async () => {
     plugin.fetchAnnotations = async () => [];
     plugin.request = async () => { throw new Error("Unexpected document write"); };
     await plugin.importAnnotations(item);
+});
+
+test("fetchAnnotations reads each attachment's annotation children with pagination", async () => {
+    const plugin = makePlugin();
+    const item = remoteItem("PAPER1");
+    item.attachments = [{ key: "PDF1", data: { itemType: "attachment", contentType: "application/pdf" } }];
+    const paths = [];
+    let call = 0;
+    plugin.zoteroRequest = async (path) => {
+        paths.push(path);
+        call += 1;
+        const headers = { get: () => "2" };
+        if (call === 1) return { data: [{ key: "ANNO1", data: { itemType: "annotation", annotationText: "First" } }], response: { headers } };
+        return { data: [{ key: "ANNO2", data: { itemType: "annotation", annotationText: "Second" } }], response: { headers } };
+    };
+    const annotations = await plugin.fetchAnnotations(item);
+    assert.deepEqual(annotations.map((annotation) => annotation.key), ["ANNO1", "ANNO2"]);
+    assert.equal(annotations[0].attachmentKey, "PDF1");
+    assert.equal(paths.length, 2);
+    assert.ok(paths[0].includes("/items/PDF1/children?itemType=annotation"));
+    assert.ok(paths[1].includes("start="));
+    assert.ok(paths.every((path) => !path.includes("parentItem=")));
+});
+
+test("fetchAnnotations stops on a short page when the total is unknown", async () => {
+    const plugin = makePlugin();
+    const item = remoteItem("PAPER1");
+    item.attachments = [{ key: "PDF1", data: { itemType: "attachment", contentType: "application/pdf" } }];
+    const paths = [];
+    plugin.zoteroRequest = async (path) => {
+        paths.push(path);
+        return { data: [{ key: "ANNO1", data: { itemType: "annotation" } }] };
+    };
+    const annotations = await plugin.fetchAnnotations(item);
+    assert.equal(annotations.length, 1);
+    assert.equal(paths.length, 1);
 });

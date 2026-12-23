@@ -6,7 +6,19 @@
 }
 
 .siyuan-plugin-zotero-notes__dock {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
   background: var(--b3-theme-background);
+}
+
+.siyuan-plugin-zotero-notes__dock > .siyuan-plugin-zotero-notes {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  height: auto;
 }
 
 .siyuan-plugin-zotero-notes__toolbar {
@@ -23,6 +35,7 @@
 }
 
 .siyuan-plugin-zotero-notes__icon {
+  flex: 0 0 auto;
   width: 28px;
   min-width: 28px;
   padding: 0;
@@ -37,9 +50,11 @@
 
 .siyuan-plugin-zotero-notes__tree {
   overflow: auto;
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
-  padding: 4px 4px 16px;
+  padding: 4px 4px 18px;
+  scroll-padding-bottom: 18px;
+  overscroll-behavior: contain;
 }
 
 .siyuan-plugin-zotero-notes__tree ul {
@@ -158,6 +173,210 @@
   white-space: nowrap;
 }
 
+.siyuan-plugin-zotero-notes__read-filter {
+  /* 不参与收缩：否则会被搜索框挤到只剩「全部」两个字都截断的宽度。 */
+  flex: 0 0 auto;
+  min-width: 72px;
+  height: 28px;
+  max-width: 96px;
+  /* 宿主 .b3-select 是 display:flex 且 align-items:normal，去掉纵向内边距后 20px 行高的文字会贴顶；这里恢复纵向内边距并居中。 */
+  align-items: center;
+  padding: 4px 6px;
+  font-size: 12px;
+}
+
+/* Dock 底部固定三个动作按钮：打开首页 / 打开笔记 / 更多，仅作用于当前选中的单一条目。 */
+.siyuan-plugin-zotero-notes__dock-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 6px;
+  padding: 8px;
+  border-top: 1px solid var(--b3-border-color);
+  background: var(--b3-theme-background);
+}
+
+.siyuan-plugin-zotero-notes__dock-action {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 28px;
+  padding: 0 4px;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.siyuan-plugin-zotero-notes__dock-action:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.siyuan-plugin-zotero-notes__dock-action .siyuan-plugin-zotero-notes__action-label {
+  flex: 0 1 auto;
+}
+
+.siyuan-plugin-zotero-notes__read {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--b3-theme-on-surface);
+}
+
+.siyuan-plugin-zotero-notes__read-badge {
+  flex: none;
+  padding: 0 6px;
+  border: 1px solid var(--b3-border-color);
+  border-radius: 8px;
+  line-height: 16px;
+}
+
+.siyuan-plugin-zotero-notes__read-badge[data-status="reading"] {
+  color: var(--b3-theme-primary);
+  border-color: var(--b3-theme-primary);
+}
+
+.siyuan-plugin-zotero-notes__read-badge[data-status="read"] {
+  color: var(--b3-theme-success, #4caf50);
+  border-color: var(--b3-theme-success, #4caf50);
+}
+
+.siyuan-plugin-zotero-notes__read-badge[data-status="shelved"] {
+  opacity: 0.8;
+}
+
+.siyuan-plugin-zotero-notes__read-badge[data-status="unset"] {
+  opacity: 0.55;
+}
+
+.siyuan-plugin-zotero-notes__read-progress {
+  flex: 1;
+  min-width: 24px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--b3-border-color);
+  overflow: hidden;
+}
+
+.siyuan-plugin-zotero-notes__read-progress-bar {
+  height: 100%;
+  background: var(--b3-theme-primary);
+}
+
+.siyuan-plugin-zotero-notes__read-progress[data-state="unset"] {
+  opacity: 0.45;
+}
+
+.siyuan-plugin-zotero-notes__read-percent {
+  flex: none;
+  min-width: 30px;
+  text-align: right;
+}
+
+.siyuan-plugin-zotero-notes__item {
+  cursor: pointer;
+  outline: none;
+}
+
+.siyuan-plugin-zotero-notes__item:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--b3-theme-primary);
+}
+
+.siyuan-plugin-zotero-notes__item[data-selected="true"],
+.siyuan-plugin-zotero-notes__item[aria-selected="true"] {
+  background: var(--b3-list-hover);
+  box-shadow: inset 2px 0 0 var(--b3-theme-primary);
+}
+
+.siyuan-plugin-zotero-notes__read-dialog .b3-label {
+  gap: 8px;
+  align-items: center;
+}
+
+.siyuan-plugin-zotero-notes__stats-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.siyuan-plugin-zotero-notes__stats-section h4 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  color: var(--b3-theme-on-background);
+}
+
+.siyuan-plugin-zotero-notes__stats-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 6px;
+}
+
+.siyuan-plugin-zotero-notes__stats-fact {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border: 1px solid var(--b3-border-color);
+  border-radius: 4px;
+  font-size: 12px;
+  color: var(--b3-theme-on-surface);
+}
+
+.siyuan-plugin-zotero-notes__stats-fact b {
+  color: var(--b3-theme-on-background);
+  font-size: 14px;
+}
+
+.siyuan-plugin-zotero-notes__stats-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: 12px;
+}
+
+.siyuan-plugin-zotero-notes__stats-label {
+  flex: 0 0 40%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--b3-theme-on-surface);
+}
+
+.siyuan-plugin-zotero-notes__stats-bar {
+  flex: 1;
+  min-width: 24px;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--b3-border-color);
+  overflow: hidden;
+}
+
+.siyuan-plugin-zotero-notes__stats-bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--b3-theme-primary);
+}
+
+.siyuan-plugin-zotero-notes__stats-value {
+  flex: none;
+  min-width: 34px;
+  text-align: right;
+  color: var(--b3-theme-on-background);
+}
+
+.siyuan-plugin-zotero-notes__stats-note,
+.siyuan-plugin-zotero-notes__stats-empty {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--b3-theme-on-surface);
+}
+
 .siyuan-plugin-zotero-notes__empty {
   padding: 20px 12px;
   color: var(--b3-theme-on-surface);
@@ -274,8 +493,10 @@
   display: flex;
   flex-direction: column;
   width: 100%;
-  height: 100%;
-  min-height: 0;
+  /* 宿主把根节点挂进自适应高度容器，height: 100% 会变成内容高度导致整页被裁；
+     这里按弹窗内容区高度收口，让内部 .settings-body 自己滚动，标签栏与底部按钮保持可见。 */
+  height: min(580px, calc(100dvh - 190px));
+  min-height: 260px;
   overflow: hidden;
   container-type: inline-size;
 }
@@ -339,6 +560,23 @@
   box-sizing: border-box;
 }
 
+.siyuan-plugin-zotero-notes__settings-field input[type="checkbox"].b3-switch {
+  justify-self: start;
+}
+
+.siyuan-plugin-zotero-notes__settings-field--wide {
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+}
+
+.siyuan-plugin-zotero-notes__settings-field--wide textarea {
+  width: 100%;
+  min-height: 140px;
+  resize: vertical;
+  font-family: var(--b3-font-family-code, monospace);
+  line-height: 1.55;
+}
+
 .siyuan-plugin-zotero-notes__settings-label {
   font-weight: 500;
   overflow-wrap: anywhere;
@@ -348,6 +586,13 @@
   grid-column: 1 / -1;
   color: var(--b3-theme-on-surface);
   line-height: 1.6;
+  /* 继承来的 overflow-wrap:anywhere 会把 DOI 等占位符拆成两行；中文词（如「附件循环」）也不允许从词中间断开，只在标点/空格处换行，确实放不下时才由 break-word 兜底。 */
+  overflow-wrap: break-word;
+  word-break: keep-all;
+}
+
+.siyuan-plugin-zotero-notes__placeholder {
+  white-space: nowrap;
 }
 
 .siyuan-plugin-zotero-notes__picker {
@@ -676,3 +921,852 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+.siyuan-plugin-zotero-notes__annotation-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.siyuan-plugin-zotero-notes__annotation-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--b3-border-color);
+  border-radius: 6px;
+}
+
+.siyuan-plugin-zotero-notes__annotation-text {
+  font-size: 13px;
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.siyuan-plugin-zotero-notes__annotation-comment {
+  font-size: 12px;
+  color: var(--b3-theme-on-surface-light);
+}
+
+.siyuan-plugin-zotero-notes__annotation-row .b3-button {
+  align-self: flex-start;
+}
+
+.siyuan-plugin-zotero-notes__citation-card {
+  position: fixed;
+  z-index: 2147483000;
+  max-width: min(360px, calc(100vw - 24px));
+  padding: 10px 12px;
+  border: 1px solid var(--b3-border-color);
+  border-radius: 8px;
+  background: var(--b3-theme-background);
+  color: var(--b3-theme-on-background);
+  box-shadow: var(--b3-dialog-shadow, 0 6px 24px rgba(0, 0, 0, 0.18));
+  animation: zotero-notes-citation-card-in 120ms ease-out;
+}
+
+.siyuan-plugin-zotero-notes__citation-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.siyuan-plugin-zotero-notes__citation-card-meta {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--b3-theme-on-surface-light);
+  overflow-wrap: anywhere;
+}
+
+.siyuan-plugin-zotero-notes__citation-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+@keyframes zotero-notes-citation-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .siyuan-plugin-zotero-notes__citation-card {
+    animation: none;
+  }
+}
+
+/* 首页附件表：不再强制 100% 宽度挤出半字；单元格按内容完整展开，超出宽度由外层容器横向滚动承接，状态列与表头都不截断。 */
+/* 思源 3.9 的表格实际横向滚动容器是 .table 内的 div[contenteditable=false]（旧版用 .table__container），
+   只改 .table 会让滚动条仍按默认样式隐藏，因此两层都要覆盖。 */
+.protyle-wysiwyg [custom-zotero-home="true"] .table,
+.protyle-wysiwyg [custom-zotero-home="true"] .table__container,
+.protyle-wysiwyg [custom-zotero-home="true"] .table > div[contenteditable="false"] {
+  max-width: 100%;
+  overflow-x: auto !important;
+  scrollbar-width: thin;
+}
+.protyle-wysiwyg [custom-zotero-home="true"] .table::-webkit-scrollbar,
+.protyle-wysiwyg [custom-zotero-home="true"] .table__container::-webkit-scrollbar,
+.protyle-wysiwyg [custom-zotero-home="true"] .table > div[contenteditable="false"]::-webkit-scrollbar {
+  height: 8px;
+}
+.protyle-wysiwyg [custom-zotero-home="true"] .table::-webkit-scrollbar-track,
+.protyle-wysiwyg [custom-zotero-home="true"] .table__container::-webkit-scrollbar-track,
+.protyle-wysiwyg [custom-zotero-home="true"] .table > div[contenteditable="false"]::-webkit-scrollbar-track {
+  background: transparent;
+}
+.protyle-wysiwyg [custom-zotero-home="true"] .table::-webkit-scrollbar-thumb,
+.protyle-wysiwyg [custom-zotero-home="true"] .table__container::-webkit-scrollbar-thumb,
+.protyle-wysiwyg [custom-zotero-home="true"] .table > div[contenteditable="false"]::-webkit-scrollbar-thumb {
+  border-radius: 4px;
+  background: var(--b3-scroll-color, var(--b3-border-color));
+}
+.protyle-wysiwyg [custom-zotero-home="true"] table {
+  width: max-content !important;
+  min-width: 100%;
+  max-width: none !important;
+  table-layout: auto !important;
+}
+.protyle-wysiwyg [custom-zotero-home="true"] table th,
+.protyle-wysiwyg [custom-zotero-home="true"] table td {
+  white-space: nowrap !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+  overflow-wrap: normal;
+  word-break: keep-all;
+}
+.protyle-wysiwyg [custom-zotero-home="true"] table th { white-space: nowrap !important; }
+
+/* ── 条目编辑与永久删除对话框 ───────────────────────────── */
+
+.siyuan-plugin-zotero-notes__edit-dialog-body,
+.siyuan-plugin-zotero-notes__delete-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.siyuan-plugin-zotero-notes__edit-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.siyuan-plugin-zotero-notes__edit-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  font-weight: inherit;
+}
+
+.siyuan-plugin-zotero-notes__edit-label {
+  font-weight: 500;
+  color: var(--b3-theme-on-background);
+  overflow-wrap: anywhere;
+}
+
+.siyuan-plugin-zotero-notes__edit-input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.siyuan-plugin-zotero-notes__edit-textarea {
+  display: block;
+  width: 100%;
+  height: 156px;
+  min-height: 140px;
+  max-height: 42dvh;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  resize: vertical;
+  line-height: 1.6;
+  font-family: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: normal;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+  scrollbar-width: auto;
+  scrollbar-color: var(--b3-theme-on-surface) var(--b3-theme-surface);
+}
+
+.siyuan-plugin-zotero-notes__edit-textarea::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+.siyuan-plugin-zotero-notes__edit-textarea::-webkit-scrollbar-track {
+  background: var(--b3-theme-surface);
+  border-radius: 6px;
+}
+
+.siyuan-plugin-zotero-notes__edit-textarea::-webkit-scrollbar-thumb {
+  background-color: var(--b3-theme-on-surface) !important;
+  border-radius: 6px !important;
+  box-shadow: none !important;
+}
+
+.siyuan-plugin-zotero-notes__edit-hint {
+  color: var(--b3-theme-on-surface);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: break-word;
+}
+
+.siyuan-plugin-zotero-notes__edit-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--b3-border-color);
+  border-left: 3px solid var(--b3-theme-primary);
+  border-radius: 6px;
+  background: var(--b3-theme-surface);
+  color: var(--b3-theme-on-background);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.siyuan-plugin-zotero-notes__edit-banner[hidden] {
+  display: none !important;
+}
+
+.siyuan-plugin-zotero-notes__edit-banner--error {
+  border-color: var(--b3-theme-error);
+  border-left-color: var(--b3-theme-error);
+  color: var(--b3-theme-error);
+  background: var(--b3-card-error-background, rgba(211, 47, 47, 0.1));
+}
+
+.siyuan-plugin-zotero-notes__edit-banner--conflict {
+  border-color: var(--b3-card-warning-color, #d89000);
+  border-left-color: var(--b3-card-warning-color, #d89000);
+  background: var(--b3-card-warning-background, rgba(255, 193, 7, 0.12));
+}
+
+.siyuan-plugin-zotero-notes__edit-banner--info {
+  border-left-color: var(--b3-theme-primary);
+}
+
+.siyuan-plugin-zotero-notes__edit-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.siyuan-plugin-zotero-notes__edit-banner-actions button {
+  margin: 0;
+}
+
+.siyuan-plugin-zotero-notes__delete-warning {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border: 1px solid var(--b3-theme-error);
+  border-left: 3px solid var(--b3-theme-error);
+  border-radius: 6px;
+  background: var(--b3-card-error-background, rgba(211, 47, 47, 0.08));
+  line-height: 1.6;
+}
+
+.siyuan-plugin-zotero-notes__delete-warning strong {
+  color: var(--b3-theme-error);
+}
+
+.siyuan-plugin-zotero-notes__delete-warning p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--b3-theme-on-background);
+  overflow-wrap: anywhere;
+}
+
+.siyuan-plugin-zotero-notes__delete-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  line-height: 1.6;
+  overflow-wrap: break-word;
+}
+
+.siyuan-plugin-zotero-notes__delete-item strong {
+  min-width: 0;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.siyuan-plugin-zotero-notes__delete-children {
+  margin: 0;
+  font-size: 13px;
+  color: var(--b3-theme-on-surface);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.siyuan-plugin-zotero-notes__delete-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  font-weight: inherit;
+  line-height: 1.55;
+  cursor: pointer;
+}
+
+.siyuan-plugin-zotero-notes__delete-check input[type="checkbox"] {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 3px 0 0;
+  accent-color: var(--b3-theme-error);
+}
+
+.siyuan-plugin-zotero-notes__delete-check span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
+.siyuan-plugin-zotero-notes__delete-confirm {
+  background-color: var(--b3-theme-error) !important;
+  border: 1px solid var(--b3-theme-error) !important;
+  color: #fff !important;
+}
+
+.siyuan-plugin-zotero-notes__delete-confirm:disabled,
+.siyuan-plugin-zotero-notes__delete-confirm:disabled:hover,
+.siyuan-plugin-zotero-notes__delete-confirm:disabled:focus {
+  background-color: var(--b3-theme-surface) !important;
+  border: 1px solid var(--b3-border-color) !important;
+  color: var(--b3-theme-on-surface) !important;
+  opacity: 0.8;
+  cursor: not-allowed;
+  box-shadow: none !important;
+}
+
+.siyuan-plugin-zotero-notes__relation-types {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.siyuan-plugin-zotero-notes__relation-remove {
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding: 2px 8px;
+  height: 24px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* ── 批量删除条目列表 ─────────────────────────────────── */
+
+.siyuan-plugin-zotero-notes__delete-items {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.siyuan-plugin-zotero-notes__delete-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0 0 0 18px;
+  max-height: 168px;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  line-height: 1.55;
+}
+
+.siyuan-plugin-zotero-notes__delete-list li {
+  min-width: 0;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.siyuan-plugin-zotero-notes__delete-list strong {
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+/* ── 资源页 ─────────────────────────────────────────────── */
+
+.siyuan-plugin-zotero-notes__dialog .siyuan-plugin-zotero-notes__resource-host {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
+  overflow-wrap: normal;
+  scrollbar-gutter: auto;
+  container-type: inline-size;
+}
+
+.siyuan-plugin-zotero-notes__resource {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  color: var(--b3-theme-on-background);
+}
+
+.siyuan-plugin-zotero-notes__resource-tabs {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 4px;
+  padding: 6px 12px 0;
+  border-bottom: 1px solid var(--b3-border-color);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+
+.siyuan-plugin-zotero-notes__resource-tab {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--b3-theme-on-background);
+  box-shadow: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.siyuan-plugin-zotero-notes__resource-tab:hover {
+  background: var(--b3-list-hover);
+}
+
+.siyuan-plugin-zotero-notes__resource-tab[data-active="true"] {
+  color: var(--b3-theme-primary);
+  box-shadow: inset 0 -2px var(--b3-theme-primary);
+}
+
+.siyuan-plugin-zotero-notes__resource-tab:focus-visible {
+  outline: 1px solid var(--b3-theme-primary);
+  outline-offset: -2px;
+}
+
+.siyuan-plugin-zotero-notes__resource-count {
+  display: inline-block;
+  min-width: 20px;
+  padding: 0 6px;
+  border-radius: 10px;
+  background: var(--b3-theme-surface);
+  color: var(--b3-theme-on-surface);
+  font-size: 12px;
+  line-height: 18px;
+  text-align: center;
+}
+
+.siyuan-plugin-zotero-notes__resource-tab[data-active="true"] .siyuan-plugin-zotero-notes__resource-count {
+  background: var(--b3-theme-primary);
+  color: var(--b3-theme-on-primary, #fff);
+}
+
+.siyuan-plugin-zotero-notes__resource-panels {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.siyuan-plugin-zotero-notes__resource-panel {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  min-width: 0;
+  padding: 10px 12px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.siyuan-plugin-zotero-notes__resource-panel[hidden] {
+  display: none !important;
+}
+
+.siyuan-plugin-zotero-notes__resource-filters {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.siyuan-plugin-zotero-notes__resource-search {
+  flex: 1 1 200px;
+  min-width: 0;
+  margin: 0;
+}
+
+.siyuan-plugin-zotero-notes__resource-filter {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+}
+
+.siyuan-plugin-zotero-notes__resource-selection {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.siyuan-plugin-zotero-notes__resource-small {
+  flex: 0 0 auto;
+  height: 26px;
+  margin: 0;
+  padding: 2px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.siyuan-plugin-zotero-notes__resource-small:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.siyuan-plugin-zotero-notes__resource-selected {
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--b3-theme-on-surface);
+  white-space: nowrap;
+}
+
+.siyuan-plugin-zotero-notes__resource-list {
+  flex: 1 1 160px;
+  min-height: 140px;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  border: 1px solid var(--b3-border-color);
+  border-radius: 6px;
+  background: var(--b3-theme-background);
+}
+
+.siyuan-plugin-zotero-notes__resource-empty {
+  padding: 24px 16px;
+  color: var(--b3-theme-on-surface);
+  font-size: 13px;
+  line-height: 1.6;
+  text-align: center;
+}
+
+.siyuan-plugin-zotero-notes__resource-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--b3-border-color);
+}
+
+.siyuan-plugin-zotero-notes__resource-row:last-child {
+  border-bottom: 0;
+}
+
+.siyuan-plugin-zotero-notes__resource-row:hover {
+  background: var(--b3-list-hover);
+}
+
+.siyuan-plugin-zotero-notes__resource-check {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: var(--b3-theme-primary);
+  cursor: pointer;
+}
+
+.siyuan-plugin-zotero-notes__resource-check:disabled {
+  cursor: not-allowed;
+}
+
+.siyuan-plugin-zotero-notes__resource-row-main {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.siyuan-plugin-zotero-notes__resource-row-title {
+  min-width: 0;
+  font-weight: 500;
+  line-height: 1.5;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.siyuan-plugin-zotero-notes__resource-row-meta {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--b3-theme-on-surface);
+  line-height: 1.5;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.siyuan-plugin-zotero-notes__resource-row-status {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  max-width: 42%;
+}
+
+.siyuan-plugin-zotero-notes__resource-percent {
+  font-size: 12px;
+  color: var(--b3-theme-on-surface);
+  white-space: nowrap;
+}
+
+.siyuan-plugin-zotero-notes__resource-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 7px;
+  border: 1px solid var(--b3-border-color);
+  border-radius: 10px;
+  background: var(--b3-theme-surface);
+  color: var(--b3-theme-on-background);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.siyuan-plugin-zotero-notes__resource-badge[data-status="reading"] {
+  color: var(--b3-theme-primary);
+  border-color: var(--b3-theme-primary);
+}
+
+.siyuan-plugin-zotero-notes__resource-badge[data-status="read"] {
+  color: var(--b3-theme-success, #4caf50);
+  border-color: var(--b3-theme-success, #4caf50);
+}
+
+.siyuan-plugin-zotero-notes__resource-badge[data-status="shelved"],
+.siyuan-plugin-zotero-notes__resource-badge[data-status="unset"] {
+  opacity: 0.75;
+}
+
+.siyuan-plugin-zotero-notes__resource-badge[data-state="imported"] {
+  color: var(--b3-card-success-color, #2e7d32);
+  border-color: var(--b3-card-success-color, #2e7d32);
+  background: var(--b3-card-success-background, rgba(46, 125, 50, 0.12));
+}
+
+.siyuan-plugin-zotero-notes__resource-badge[data-state="pending"] {
+  color: var(--b3-card-warning-color, #b26a00);
+  border-color: var(--b3-card-warning-color, #b26a00);
+}
+
+.siyuan-plugin-zotero-notes__resource-badge[data-state="link"] {
+  opacity: 0.75;
+}
+
+.siyuan-plugin-zotero-notes__resource-badge[data-state="translated"] {
+  color: var(--b3-theme-primary);
+  border-color: var(--b3-theme-primary);
+}
+
+.siyuan-plugin-zotero-notes__resource-badge[data-kind="home"] {
+  color: var(--b3-theme-primary);
+  border-color: var(--b3-theme-primary);
+}
+
+.siyuan-plugin-zotero-notes__resource-badge[data-kind="note"] {
+  color: var(--b3-theme-success, #4caf50);
+  border-color: var(--b3-theme-success, #4caf50);
+}
+
+.siyuan-plugin-zotero-notes__resource-progress {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--b3-border-color);
+  border-radius: 6px;
+  background: var(--b3-theme-surface);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.siyuan-plugin-zotero-notes__resource-progress[hidden] {
+  display: none !important;
+}
+
+.siyuan-plugin-zotero-notes__resource-progress-track {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--b3-border-color);
+  overflow: hidden;
+}
+
+.siyuan-plugin-zotero-notes__resource-progress-fill {
+  width: 0;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--b3-theme-primary);
+  transition: width 0.15s ease;
+}
+
+.siyuan-plugin-zotero-notes__resource-progress-text {
+  min-width: 0;
+  color: var(--b3-theme-on-background);
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.siyuan-plugin-zotero-notes__resource-summary {
+  min-width: 0;
+  color: var(--b3-theme-on-surface);
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.siyuan-plugin-zotero-notes__resource-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.siyuan-plugin-zotero-notes__resource-action {
+  flex: 0 1 auto;
+  height: 28px;
+  margin: 0;
+  padding: 2px 12px;
+  font-size: 13px;
+  line-height: 1.4;
+  white-space: normal;
+  text-align: center;
+}
+
+.siyuan-plugin-zotero-notes__resource-action:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.siyuan-plugin-zotero-notes__resource-action--danger:not(:disabled) {
+  color: var(--b3-theme-error);
+  border-color: var(--b3-theme-error);
+}
+
+.siyuan-plugin-zotero-notes__resource-action--danger:not(:disabled):hover {
+  background: var(--b3-card-error-background, rgba(211, 47, 47, 0.12));
+}
+
+.siyuan-plugin-zotero-notes__resource-footer {
+  display: flex;
+  flex: 0 0 auto;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--b3-border-color);
+  background: var(--b3-theme-background);
+}
+
+.siyuan-plugin-zotero-notes__resource-footer button {
+  margin: 0;
+}
+
+@container (max-width: 620px) {
+  .siyuan-plugin-zotero-notes__resource-tabs {
+    padding: 4px 6px 0;
+  }
+
+  .siyuan-plugin-zotero-notes__resource-panel {
+    gap: 6px;
+    padding: 8px;
+  }
+
+  .siyuan-plugin-zotero-notes__resource-row {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    padding: 8px;
+  }
+
+  .siyuan-plugin-zotero-notes__resource-row-main {
+    flex: 1 1 200px;
+  }
+
+  .siyuan-plugin-zotero-notes__resource-row-status {
+    flex: 0 1 auto;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    max-width: 100%;
+    padding-left: 24px;
+  }
+
+  .siyuan-plugin-zotero-notes__resource-action {
+    flex: 1 1 calc(50% - 8px);
+    min-width: 0;
+  }
+
+  .siyuan-plugin-zotero-notes__resource-footer {
+    padding: 8px;
+  }
+}
+
+/* 窄窗口下资源页直接铺满视口，避免左缘露出背景 Dock 的选中色边。 */
+@media (max-width: 520px) {
+  .siyuan-plugin-zotero-notes__dialog.siyuan-plugin-zotero-notes__resource-dialog {
+    width: 100vw !important;
+    max-width: 100vw !important;
+    height: 100dvh !important;
+    max-height: 100dvh !important;
+    border-radius: 0 !important;
+  }
+}
+
+

@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { makePlugin, remoteItem } = require("./helpers/load-plugin.js");
+const { makePlugin, remoteItem, dialogInstances, setDialogFactory } = require("./helpers/load-plugin.js");
 
 function setupInteraction() {
     const plugin = makePlugin();
@@ -67,10 +67,10 @@ test("ordinary document menu contains writing actions only", async () => {
     const target = menu();
     await plugin.documentMenuHandlers["open-menu-content"]({ detail: { protyle: { block: { rootID: "doc1" } }, menu: target } });
     const labels = target.items.map((item) => item.label);
-    assert.ok(labels.includes("插入 Zotero 引用"));
-    assert.ok(labels.includes("导出文档"));
-    assert.ok(labels.includes("统一多页引用"));
-    assert.equal(labels.some((label) => label.includes("回传 Note")), false);
+    assert.ok(labels.includes(plugin.t("insertCitation")));
+    assert.ok(labels.includes(plugin.t("exportDocument")));
+    assert.ok(labels.includes(plugin.t("syncConnectedCitations")));
+    assert.equal(labels.some((label) => label.includes(plugin.t("syncNote"))), false);
 });
 
 test("paper document menu contains Note actions", async () => {
@@ -82,9 +82,9 @@ test("paper document menu contains Note actions", async () => {
     const target = menu();
     await plugin.documentMenuHandlers["click-editortitleicon"]({ detail: { protyle: { block: { rootID: "paper-doc" } }, menu: target } });
     const labels = target.items.map((item) => item.label);
-    assert.ok(labels.includes("打开 Note"));
-    assert.ok(labels.includes("回传 Note"));
-    assert.ok(labels.includes("翻译 PDF"));
+    assert.ok(labels.includes(plugin.t("openNote")));
+    assert.ok(labels.includes(plugin.t("syncNote")));
+    assert.ok(labels.includes(plugin.t("translatePdf")));
 });
 
 test("document tree menu supports recovery state and unload unsubscribes exact handlers", async () => {
@@ -115,6 +115,65 @@ test("citation right-click menu exposes the citation actions", async () => {
     assert.ok(labels.includes("引用形态"));
     assert.ok(labels.includes("定位到文末条目"));
     assert.ok(labels.includes("刷新本篇引用"));
+});
+
+function makeDialogNode() {
+    const handlers = {};
+    return {
+        className: "",
+        textContent: "",
+        value: "",
+        children: [],
+        handlers,
+        classList: { add() {} },
+        append(...children) { this.children.push(...children); },
+        replaceChildren() { this.children = []; },
+        addEventListener(type, handler) { handlers[type] = handler; }
+    };
+}
+
+test("citation selector insert with an empty selection prompts instead of silently returning", () => {
+    const plugin = makePlugin();
+    plugin.library.items = [remoteItem("PAPER001")];
+    const inserted = [];
+    const enqueued = [];
+    const consulted = [];
+    plugin.insertCitations = async (items) => { inserted.push(items); };
+    plugin.enqueue = (task) => { enqueued.push(task); };
+    const resolve = plugin.resolveCitationSelection.bind(plugin);
+    plugin.resolveCitationSelection = (keys) => { consulted.push(keys); return resolve(keys); };
+
+    const previousDocument = globalThis.document;
+    const insert = makeDialogNode();
+    const nodes = {
+        ".b3-dialog__container": makeDialogNode(),
+        ".b3-dialog__content": makeDialogNode(),
+        ".b3-dialog__action": makeDialogNode(),
+        "[data-citation-search]": makeDialogNode(),
+        ".siyuan-plugin-zotero-notes__citation-list": makeDialogNode(),
+        "[data-citation-form]": makeDialogNode(),
+        "[data-citation-style]": makeDialogNode(),
+        "[data-citation-insert]": insert
+    };
+    globalThis.document = { createElement: () => makeDialogNode() };
+    setDialogFactory(() => ({ querySelector: (selector) => nodes[selector] || makeDialogNode() }));
+    try {
+        plugin.openCitationSelector();
+        const dialog = dialogInstances[dialogInstances.length - 1];
+        let destroyed = false;
+        dialog.destroy = () => { destroyed = true; };
+
+        insert.handlers.click();
+
+        // 空选时按钮仍会解析选择并给出提示，但不会入队插入、也不会关闭对话框。
+        assert.deepEqual(consulted, [[]]);
+        assert.equal(inserted.length, 0);
+        assert.equal(enqueued.length, 0);
+        assert.equal(destroyed, false);
+    } finally {
+        setDialogFactory(null);
+        globalThis.document = previousDocument;
+    }
 });
 
 test("all command palette keys have bilingual labels", () => {
