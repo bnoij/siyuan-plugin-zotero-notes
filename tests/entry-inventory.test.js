@@ -250,13 +250,13 @@ test("the interaction commands register sixteen commands and three slash command
     assert.equal(plugin.protyleSlash.length, 3);
 });
 
-test("the agent capabilities register four actions", () => {
+test("the agent capabilities register the full capability set in builder order", () => {
     const plugin = makePlugin();
     const names = [];
     plugin.registerAgentCapability = (action) => { names.push(action.name); return action.name; };
     plugin.eventBus = { on() {}, off() {} };
     plugin.registerAgentActions();
-    assert.deepEqual(names, ["ensure_papers", "write_documents", "refresh_library", "translate_paper"]);
+    assert.deepEqual(names, ["ensure_papers","write_documents","refresh_library","translate_paper","zotero_library","zotero_ui","zotero_paper","zotero_item","zotero_attachments","zotero_related","zotero_reading","zotero_citations","zotero_export","zotero_import","zotero_libraries","zotero_settings","zotero_translation","zotero_workflow"]);
 });
 
 

@@ -158,7 +158,7 @@ Dock「更多」→「资源页」，或命令面板「Zotero 笔记: 资源页�
 
 ### 14. Agent Actions、研究导入队列与事件
 
-- 对外提供 `ensure_papers`、`write_documents`、`refresh_library`、`translate_paper` 四个 Agent 能力（通过宿主 `addAgentCapability` 注册，注册失败不影响插件启动）；`write_documents` 支持 `report` / `overwrite` 冲突策略与 `expectedHash`。
+- 对外提供 18 个 Agent 能力（通过宿主 `addAgentCapability` 注册，注册失败不影响插件启动）：4 个核心能力（`ensure_papers`、`write_documents`、`refresh_library`、`translate_paper`）与 14 个领域能力（`zotero_library`、`zotero_ui`、`zotero_paper`、`zotero_item`、`zotero_attachments`、`zotero_related`、`zotero_reading`、`zotero_citations`、`zotero_export`、`zotero_import`、`zotero_libraries`、`zotero_settings`、`zotero_translation`、`zotero_workflow`）；`write_documents` 支持 `report` / `overwrite` 冲突策略与 `expectedHash`。完整「用户操作 → 能力名 → 参数 → 验证方式与结果」对照表见 [docs/agent-capabilities.md](docs/agent-capabilities.md)。
 - eventBus `GetFromPool` 每次最多返回 200 条简要文献并单独给出 `total`；`Refresh` 触发文库刷新；卸载时清理监听与翻译任务。
 - Kimi Work 可通过插件私有任务目录 `jobs/pending/` 提交任务，插件每 2 秒领取并写入 `completed/` 或 `failed/`；任务文件不含 Zotero 写入密钥。
 
@@ -390,7 +390,7 @@ Dock「更多」→「资源页」，或命令面板「Zotero 笔记: 资源页�
 
 - 发布包共十个条目：`plugin.json`、`index.js`、`index.css`、`i18n/en.json`、`i18n/zh_CN.json`、`README.md`、`README_zh_CN.md`、`icon.png`、`preview.png`、`LICENSE`；不包含 `package.json`、`tests/` 与文档截图。
 - 使用 Node.js 22+ 运行 `npm test` 或 `npm run check`（语法检查 + 全部测试）。测试套件只存在于仓库，不随发布包分发，插件运行时不会加载这些文件。
-- 文档：用户手册 [docs/manual/README.md](docs/manual/README.md)、入口矩阵 [docs/entry-matrix.md](docs/entry-matrix.md)、开发经验 [docs/development-lessons.zh_CN.md](docs/development-lessons.zh_CN.md)。
+- 文档：用户手册 [docs/manual/README.md](docs/manual/README.md)、入口矩阵 [docs/entry-matrix.md](docs/entry-matrix.md)、智能体能力对照表 [docs/agent-capabilities.md](docs/agent-capabilities.md)、开发经验 [docs/development-lessons.zh_CN.md](docs/development-lessons.zh_CN.md)。
 
 ## 反馈
 

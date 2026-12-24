@@ -13,10 +13,10 @@ function setupAgent(plugin) {
     plugin.registerAgentActions();
 }
 
-test("Agent actions expose ensure_papers, write_documents, refresh_library, and translate_paper", async () => {
+test("Agent actions expose the full Zotero capability set", async () => {
     const plugin = makePlugin();
     setupAgent(plugin);
-    assert.deepEqual(Object.keys(plugin.agentActions).sort(), ["ensure_papers", "refresh_library", "translate_paper", "write_documents"]);
+    assert.deepEqual(Object.keys(plugin.agentActions).sort(), ["ensure_papers","refresh_library","translate_paper","write_documents","zotero_attachments","zotero_citations","zotero_export","zotero_import","zotero_item","zotero_libraries","zotero_library","zotero_paper","zotero_reading","zotero_related","zotero_settings","zotero_translation","zotero_ui","zotero_workflow"]);
     plugin.ensurePapers = async () => [{ itemKey: "A", itemStatus: "created" }];
     const result = await plugin.agentActions.ensure_papers.handler({ papers: [{ title: "Paper" }] });
     assert.match(result.result, /A/);
@@ -80,9 +80,10 @@ test("agent capabilities register through the host addAgentCapability API", asyn
         return `plugin/frontend/siyuan-plugin-zotero-notes/${action.name}`;
     };
     plugin.registerAgentActions();
-    assert.deepEqual(registered.map((action) => action.name).sort(), ["ensure_papers", "refresh_library", "translate_paper", "write_documents"]);
+    assert.deepEqual(registered.map((action) => action.name).sort(), ["ensure_papers","refresh_library","translate_paper","write_documents","zotero_attachments","zotero_citations","zotero_export","zotero_import","zotero_item","zotero_libraries","zotero_library","zotero_paper","zotero_reading","zotero_related","zotero_settings","zotero_translation","zotero_ui","zotero_workflow"]);
     assert.equal(registered.every((action) => typeof action.handler === "function" && action.description && action.title), true);
-    assert.equal(plugin.agentCapabilityIds.length, 4);
+    assert.equal(registered.every((action) => action.effects && action.effects.localRead === true && !action.effects.localWrite && !action.effects.dataEgress && !action.effects.externalCost), true);
+    assert.equal(plugin.agentCapabilityIds.length, 18);
     const translate = registered.find((action) => action.name === "translate_paper");
     assert.deepEqual(translate.inputSchema.properties.mode.enum, ["mono", "dual"]);
     assert.equal(registered.some((action) => action.name === "addAgentAction"), false);

@@ -69,17 +69,19 @@ test("translate_paper returns the job error instead of reporting success", async
     assert.equal(result.result, undefined);
 });
 
-test("write_documents accepts report and overwrite but rejects error policy", async () => {
+test("write_documents accepts report, sends overwrite to strong confirmation, and rejects error policy", async () => {
     const plugin = makePlugin();
     setupAgent(plugin);
     const policies = [];
     plugin.writeDocuments = async (documents) => { policies.push(documents[0].onConflict); return []; };
     const document = { path: "/Zotero/Paper", content: "text" };
     assert.doesNotMatch(JSON.stringify(await plugin.agentActions.write_documents.handler({ documents: [{ ...document, onConflict: "report" }] })), /error/i);
-    await plugin.agentActions.write_documents.handler({ documents: [{ ...document, onConflict: "overwrite" }] });
+    const overwrite = await plugin.agentActions.write_documents.handler({ documents: [{ ...document, onConflict: "overwrite" }] });
+    assert.equal(overwrite.structuredContent.status, "awaiting_confirmation");
+    assert.equal(overwrite.structuredContent.data.requiresConfirmation, true);
     const invalid = await plugin.agentActions.write_documents.handler({ documents: [{ ...document, onConflict: "error" }] });
     assert.match(invalid.error, /Invalid|冲突/);
-    assert.deepEqual(policies, ["report", "overwrite"]);
+    assert.deepEqual(policies, ["report"]);
 });
 
 test("refreshBibliography removes only the managed block when registry becomes empty", async () => {

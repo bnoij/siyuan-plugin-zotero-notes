@@ -1426,6 +1426,49 @@ function analyzeFormatLosses(markdown, html) {
     return losses;
 }
 
+
+const AGENT_OUTPUT_SCHEMA = {
+    type: "object",
+    properties: {
+        ok: { type: "boolean", description: "Whether the operation succeeded or is waiting for the user." },
+        status: { type: "string", description: "completed, awaiting_confirmation, awaiting_user_action, invalid_args, not_found, ambiguous, or failed." },
+        action: { type: "string" },
+        summary: { type: "string", description: "Human-readable result summary." },
+        data: { type: "object", description: "Structured result payload." },
+        next: { type: "string", description: "Suggested next step for the agent." },
+        error: { type: "string" }
+    },
+    required: ["ok", "status"]
+};
+
+const AGENT_LOCATOR_PROPERTIES = {
+    itemKey: { type: "string", description: "Zotero item key; exact match." },
+    doi: { type: "string", description: "DOI; may include doi: or https://doi.org/ prefix." },
+    title: { type: "string", description: "Paper title or fragment; exact, substring, and token matching; ambiguous matches return candidates." },
+    docId: { type: "string", description: "SiYuan document ID of a bound paper homepage or Note; also used as default context." }
+};
+
+function agentFailure(code, message, next = "", extra = {}) {
+    const error = new Error(message);
+    error.agentError = { code, message, next, extra };
+    return error;
+}
+
+function agentDoiKey(value) {
+    return cleanText(value)
+        .replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "")
+        .replace(/^doi:\s*/i, "")
+        .trim()
+        .toLocaleLowerCase();
+}
+
+function agentTitleKey(value) {
+    const text = cleanText(value);
+    let normalized = text;
+    try { normalized = text.normalize("NFKC"); } catch {}
+    return normalized.toLocaleLowerCase().replace(/\s+/g, " ").trim();
+}
+
 class ZoteroNotesPlugin extends Plugin {
     async onload() {
         this.abortController = new AbortController();
@@ -1797,6 +1840,2919 @@ class ZoteroNotesPlugin extends Plugin {
         }
     }
 
+
+    agentHostSuccess(action, summary, data = {}, next = "", status = "completed") {
+        const payload = data && typeof data === "object" && !Array.isArray(data) ? data : { value: data };
+        const envelope = {
+            ok: true,
+            status,
+            action,
+            summary,
+            data: payload,
+            next: next || "操作已完成；如无后续需求可结束。"
+        };
+        return { result: JSON.stringify(envelope), structuredContent: envelope };
+    }
+
+    agentHostFailure(action, code, message, next = "", extra = {}) {
+        const envelope = {
+            ok: false,
+            status: code,
+            code,
+            action,
+            error: message,
+            ...(extra && typeof extra === "object" && !Array.isArray(extra) ? extra : {}),
+            next: next || "请检查输入或依赖状态后重试；不要猜测目标。"
+        };
+        return { error: message, structuredContent: envelope };
+    }
+
+    async runAgentCapability(action, allowed, handlers, args = {}) {
+        const requested = cleanText(args?.action);
+        if (!requested) {
+            return this.agentHostFailure("", "invalid_args", `缺少 action，可选：${allowed.join(", ")}`, `请传入 action 参数（${allowed.join(" / ")}）。`);
+        }
+        if (!allowed.includes(requested)) {
+            return this.agentHostFailure(requested, "invalid_args", `不支持的 action：${requested}。可选：${allowed.join(", ")}`, `请改用以下 action 之一：${allowed.join(" / ")}。`);
+        }
+        try {
+            const handler = handlers?.[requested];
+            if (typeof handler !== "function") throw agentFailure("failed", `能力未实现 action：${requested}`, "请检查插件版本或反馈该问题。");
+            const outcome = await handler(args || {});
+            if (outcome && outcome.structuredContent) return outcome;
+            return this.agentHostSuccess(
+                requested,
+                outcome?.summary || "已完成",
+                outcome?.data || {},
+                outcome?.next || "",
+                outcome?.status || "completed"
+            );
+        } catch (error) {
+            const info = error?.agentError;
+            if (info) {
+                return this.agentHostFailure(requested, info.code || "failed", info.message || errorMessage(error), info.next || "", info.extra || {});
+            }
+            return this.agentHostFailure(requested, "failed", errorMessage(error));
+        }
+    }
+
+    agentCapabilitySpec(name, title, description, inputSchema, handler) {
+        const rawHandler = typeof handler === "function" ? handler : async () => ({ summary: "已完成" });
+        return {
+            name,
+            title,
+            description,
+            inputSchema: { type: "object", ...(inputSchema || {}) },
+            outputSchema: AGENT_OUTPUT_SCHEMA,
+            // The host skips confirmation for plugin browser capabilities only when read-only effects are explicitly declared.
+            effects: { localRead: true },
+            handler: async (args) => {
+                try {
+                    const outcome = await rawHandler(args || {});
+                    if (outcome && outcome.structuredContent) return outcome;
+                    return this.agentHostSuccess(
+                        name,
+                        outcome?.summary || "已完成",
+                        outcome?.data || {},
+                        outcome?.next || "",
+                        outcome?.status || "completed"
+                    );
+                } catch (error) {
+                    const info = error?.agentError;
+                    if (info) {
+                        return this.agentHostFailure(name, info.code || "failed", info.message || errorMessage(error), info.next || "", info.extra || {});
+                    }
+                    return this.agentHostFailure(name, "failed", errorMessage(error));
+                }
+            }
+        };
+    }
+
+    agentText(value, name, options = {}) {
+        const { required = false, allowEmpty = true } = options;
+        if (value === undefined || value === null) {
+            if (required) throw agentFailure("invalid_args", `${name} 必填`);
+            return "";
+        }
+        if (typeof value !== "string") throw agentFailure("invalid_args", `${name} 必须是字符串`);
+        const text = cleanText(value);
+        if ((required || !allowEmpty) && !text) throw agentFailure("invalid_args", `${name} 不能为空`);
+        return text;
+    }
+
+    agentChoice(value, name, allowed, options = {}) {
+        const { required = true } = options;
+        const text = this.agentText(value, name, { required });
+        if (!required && !text) return "";
+        if (!allowed.includes(text)) {
+            throw agentFailure("invalid_args", `${name} 必须是 ${allowed.join(" / ")} 之一，实际为 ${text || "空"}`);
+        }
+        return text;
+    }
+
+    agentNumber(value, name, options = {}) {
+        const { required = false, nullable = false, integer = false, min = -Infinity, max = Infinity } = options;
+        if (value === undefined || value === null) {
+            if (nullable) return null;
+            if (required) throw agentFailure("invalid_args", `${name} 必填`);
+            return undefined;
+        }
+        if (typeof value !== "number" || !Number.isFinite(value)) throw agentFailure("invalid_args", `${name} 必须是数字`);
+        if (integer && !Number.isInteger(value)) throw agentFailure("invalid_args", `${name} 必须是整数`);
+        if (value < min || value > max) throw agentFailure("invalid_args", `${name} 必须在 ${min}–${max} 之间`);
+        return value;
+    }
+
+    agentBoolean(value, name, options = {}) {
+        const { required = false } = options;
+        if (value === undefined || value === null) {
+            if (required) throw agentFailure("invalid_args", `${name} 必填`);
+            return undefined;
+        }
+        if (typeof value !== "boolean") throw agentFailure("invalid_args", `${name} 必须是布尔值`);
+        return value;
+    }
+
+    agentStringList(value, name, options = {}) {
+        const { required = false, max = 100, allowEmpty = false } = options;
+        if (value === undefined || value === null) {
+            if (required) throw agentFailure("invalid_args", `${name} 必填`);
+            return [];
+        }
+        if (!Array.isArray(value)) throw agentFailure("invalid_args", `${name} 必须是数组`);
+        if (value.length > max) throw agentFailure("invalid_args", `${name} 最多 ${max} 项`);
+        if (required && !value.length) throw agentFailure("invalid_args", `${name} 至少需要 1 项`);
+        return value.map((entry, index) => this.agentText(entry, `${name}[${index}]`, { required: !allowEmpty, allowEmpty }));
+    }
+
+    agentPlainObject(value, name, options = {}) {
+        const { required = false } = options;
+        if (value === undefined || value === null) {
+            if (required) throw agentFailure("invalid_args", `${name} 必填`);
+            return null;
+        }
+        if (typeof value !== "object" || Array.isArray(value)) throw agentFailure("invalid_args", `${name} 必须是对象`);
+        return value;
+    }
+
+    agentItems() {
+        const items = Array.isArray(this.library?.items) ? this.library.items.filter((item) => item?.key) : [];
+        if (items.length) return items;
+        const objects = this.library?.itemObjects && typeof this.library.itemObjects === "object" ? Object.values(this.library.itemObjects) : [];
+        return objects.filter((item) => item?.key && item?.data && !["attachment", "annotation", "note"].includes(item.data.itemType));
+    }
+
+    agentItemSummary(item) {
+        return {
+            itemKey: item?.key || "",
+            title: item ? itemTitle(item) : "",
+            authors: item ? itemAuthors(item) : "",
+            year: item ? itemYear(item) : "",
+            doi: cleanText(item?.data?.DOI || item?.data?.doi)
+        };
+    }
+
+    agentAmbiguous(label, matches) {
+        return agentFailure(
+            "ambiguous",
+            `${label}匹配到 ${matches.length} 篇文献，无法确定目标`,
+            "请从 data.candidates 中选择 itemKey，或提供更精确的标题/DOI 后重试；不要自行猜测。",
+            { candidates: matches.map((item) => this.agentItemSummary(item)) }
+        );
+    }
+
+    async resolveAgentItem(args = {}) {
+        const itemKey = this.agentText(args.itemKey, "itemKey");
+        const doi = this.agentText(args.doi, "doi");
+        const title = this.agentText(args.title, "title");
+        const docId = this.agentText(args.docId, "docId");
+        const items = this.agentItems();
+        if (itemKey) {
+            const item = items.find((candidate) => candidate.key === itemKey);
+            if (!item) throw agentFailure("not_found", `文献 ${itemKey} 不存在于当前文库`, "请先刷新文库，或核对 itemKey 是否输入正确。");
+            return item;
+        }
+        if (doi) {
+            const want = agentDoiKey(doi);
+            const matches = want ? items.filter((candidate) => agentDoiKey(candidate?.data?.DOI || candidate?.data?.doi) === want) : [];
+            if (!matches.length) throw agentFailure("not_found", `未找到 DOI 为 ${doi} 的文献`, "请核对 DOI，或先用 title 搜索候选。");
+            if (matches.length > 1) throw this.agentAmbiguous(`DOI ${doi} `, matches);
+            return matches[0];
+        }
+        if (title) {
+            const query = agentTitleKey(title);
+            if (!query) throw agentFailure("invalid_args", "title 不能为空");
+            const tokens = query.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+            const exact = [];
+            const partial = [];
+            for (const candidate of items) {
+                const value = agentTitleKey(itemTitle(candidate));
+                if (!value) continue;
+                if (value === query) exact.push(candidate);
+                else if (value.includes(query) || query.includes(value)) partial.push(candidate);
+                else if (tokens.length && tokens.every((token) => value.includes(token))) partial.push(candidate);
+            }
+            const matches = exact.length ? exact : partial;
+            if (!matches.length) throw agentFailure("not_found", `未找到标题匹配「${title}」的文献`, "请先用 list_items 按关键词检索，确认准确标题或 itemKey。");
+            if (matches.length > 1) throw this.agentAmbiguous(`标题「${title}」`, matches);
+            return matches[0];
+        }
+        if (docId) {
+            const item = this.boundItemForDocument?.(docId);
+            if (!item) throw agentFailure("not_found", `文档 ${docId} 没有绑定 Zotero 文献`, "请换用 itemKey/doi/title，或打开已绑定的论文页后重试。");
+            return item;
+        }
+        let active = null;
+        try { active = this.activeDocumentItem?.(); } catch {}
+        if (active?.key) return active;
+        let selected = null;
+        try { selected = this.selectedItem?.(); } catch {}
+        if (selected?.key) return selected;
+        throw agentFailure("invalid_args", "未提供定位信息，且当前没有已绑定文档或 Dock 选中项", "请传入 itemKey / doi / title，或先打开已绑定的论文文档、在 Dock 中选中条目。");
+    }
+
+    async resolveAgentItems(args = {}, options = {}) {
+        const max = options.max || 100;
+        const finish = (resolved) => {
+            const seen = new Set();
+            return resolved.filter((item) => {
+                if (!item?.key || seen.has(item.key)) return false;
+                seen.add(item.key);
+                return true;
+            });
+        };
+        if (args.items !== undefined) {
+            if (!Array.isArray(args.items)) throw agentFailure("invalid_args", "items 必须是数组");
+            if (!args.items.length) throw agentFailure("invalid_args", "items 至少需要 1 项");
+            if (args.items.length > max) throw agentFailure("invalid_args", `items 最多 ${max} 项`);
+            const resolved = [];
+            for (let index = 0; index < args.items.length; index += 1) {
+                const locator = args.items[index];
+                if (!locator || typeof locator !== "object" || Array.isArray(locator)) {
+                    throw agentFailure("invalid_args", `items[${index}] 必须是包含 itemKey/doi/title/docId 的对象`);
+                }
+                try {
+                    resolved.push(await this.resolveAgentItem(locator));
+                } catch (error) {
+                    if (!error?.agentError) throw error;
+                    const info = error.agentError;
+                    throw agentFailure(info.code, `items[${index}]：${info.message}`, info.next, info.extra);
+                }
+            }
+            return finish(resolved);
+        }
+        if (args.itemKeys !== undefined) {
+            const keys = this.agentStringList(args.itemKeys, "itemKeys", { required: true, max });
+            const resolved = [];
+            for (let index = 0; index < keys.length; index += 1) {
+                try {
+                    resolved.push(await this.resolveAgentItem({ itemKey: keys[index] }));
+                } catch (error) {
+                    if (!error?.agentError) throw error;
+                    const info = error.agentError;
+                    throw agentFailure(info.code, `itemKeys[${index}]：${info.message}`, info.next, info.extra);
+                }
+            }
+            return finish(resolved);
+        }
+        return finish([await this.resolveAgentItem(args)]);
+    }
+
+    resolveAgentTargetItem(args = {}) {
+        const nested = args.target && typeof args.target === "object" && !Array.isArray(args.target) ? args.target : {};
+        return this.resolveAgentItem({
+            itemKey: args.targetItemKey !== undefined ? args.targetItemKey : nested.itemKey,
+            doi: args.targetDoi !== undefined ? args.targetDoi : nested.doi,
+            title: args.targetTitle !== undefined ? args.targetTitle : nested.title
+        });
+    }
+
+    openStrongConfirmDialog(options = {}) {
+        const phrase = String(options.phrase || "确认操作").trim();
+        const targets = Array.isArray(options.targets) ? options.targets.filter((entry) => entry && (entry.title || entry.key)) : [];
+        const dialog = new Dialog({
+            title: options.title || "确认操作",
+            content: `<div class="b3-dialog__content siyuan-plugin-zotero-notes__dialog-body siyuan-plugin-zotero-notes__delete-dialog-body">
+                    <div class="siyuan-plugin-zotero-notes__delete-warning">
+                        <strong>${escapeHTML(options.warningTitle || "此操作会覆盖或替换已有内容")}</strong>
+                        <p>${escapeHTML(options.warningDetail || "请确认目标无误；确认前不会执行任何写入。")}</p>
+                        ${options.warningNote ? `<p>${escapeHTML(options.warningNote)}</p>` : ""}
+                    </div>
+                    ${targets.length ? `<ul class="siyuan-plugin-zotero-notes__delete-list" data-strong-confirm-list>${targets.map((entry) => `<li><strong>${escapeHTML(entry.title || "")}</strong> <span class="siyuan-plugin-zotero-notes__meta">${escapeHTML(entry.key || "")}</span></li>`).join("")}</ul>` : ""}
+                    <label class="siyuan-plugin-zotero-notes__delete-check">
+                        <input type="checkbox" data-strong-confirm-check>
+                        <span>${escapeHTML(options.checkLabel || "我已确认上述目标，并了解此操作可能覆盖已有内容")}</span>
+                    </label>
+                    <label class="siyuan-plugin-zotero-notes__edit-field">
+                        <span class="siyuan-plugin-zotero-notes__edit-label">${escapeHTML(options.phraseLabel || `请输入「${phrase}」以确认`)}</span>
+                        <input class="b3-text-field siyuan-plugin-zotero-notes__edit-input" type="text" data-strong-confirm-title autocomplete="off" placeholder="${escapeHTML(phrase)}">
+                    </label>
+                    <div class="siyuan-plugin-zotero-notes__edit-banner" data-strong-confirm-banner hidden></div>
+                </div>
+                <div class="b3-dialog__action siyuan-plugin-zotero-notes__dialog-action">
+                    <button class="b3-button b3-button--cancel" data-strong-confirm-cancel>${escapeHTML(options.cancelLabel || this.t("cancel"))}</button>
+                    <button class="b3-button siyuan-plugin-zotero-notes__delete-confirm" data-strong-confirm-button disabled>${escapeHTML(options.confirmLabel || "确认")}</button>
+                </div>`,
+            width: "min(600px, calc(100vw - 24px))",
+            destroyCallback: () => {
+                if (typeof options.onCancel === "function") {
+                    try { options.onCancel(); } catch {}
+                }
+            }
+        });
+        this.prepareDialog(dialog);
+        const check = dialog.element.querySelector("[data-strong-confirm-check]");
+        const titleInput = dialog.element.querySelector("[data-strong-confirm-title]");
+        const cancel = dialog.element.querySelector("[data-strong-confirm-cancel]");
+        const confirm = dialog.element.querySelector("[data-strong-confirm-button]");
+        const banner = dialog.element.querySelector("[data-strong-confirm-banner]");
+        const state = { busy: false, blocked: false, confirmed: false };
+        const satisfied = () => !!check?.checked && String(titleInput?.value || "").trim() === phrase;
+        const syncButton = () => {
+            if (!confirm) return;
+            confirm.disabled = state.busy || state.blocked || !satisfied();
+            confirm.textContent = state.busy ? (options.runningLabel || "正在执行…") : (options.confirmLabel || "确认");
+        };
+        const showError = (message) => {
+            if (!banner) return;
+            banner.className = "siyuan-plugin-zotero-notes__edit-banner siyuan-plugin-zotero-notes__edit-banner--error";
+            banner.innerHTML = `<strong>${escapeHTML(options.errorTitle || "操作失败")}</strong><div>${escapeHTML(message)}</div>`;
+            banner.hidden = false;
+            try { banner.scrollIntoView?.({ block: "nearest" }); } catch {}
+        };
+        check?.addEventListener("change", syncButton);
+        titleInput?.addEventListener("input", syncButton);
+        cancel?.addEventListener("click", () => dialog.destroy());
+        confirm?.addEventListener("click", () => {
+            if (state.busy || state.blocked || !satisfied()) return;
+            state.busy = true;
+            state.confirmed = true;
+            syncButton();
+            if (banner) banner.hidden = true;
+            Promise.resolve()
+                .then(() => options.onConfirm?.())
+                .then((result) => {
+                    state.busy = false;
+                    syncButton();
+                    dialog.destroy();
+                    const message = typeof options.successMessage === "function" ? options.successMessage(result) : options.successMessage;
+                    if (message) showMessage(message, 6000);
+                })
+                .catch((error) => {
+                    state.busy = false;
+                    syncButton();
+                    showError(errorMessage(error));
+                    this.reportFailure?.(error);
+                });
+        });
+        syncButton();
+        return dialog;
+    }
+
+
+    async agentEnvironmentReport() {
+        const rows = [];
+        let zoteroOK = false;
+        let zoteroDetail = "";
+        try {
+            const result = await this.zoteroPage(`${USER_PREFIX}/items?limit=1`);
+            zoteroOK = !!result?.serverID;
+            zoteroDetail = zoteroOK ? `文库 ID ${result.serverID}` : "未返回文库 ID";
+        } catch (error) {
+            zoteroDetail = errorMessage(error);
+        }
+        rows.push({ key: "zotero", label: "Zotero 连接", ok: zoteroOK, detail: zoteroDetail });
+        let pdfOK = false;
+        let pdfDetail = "";
+        const executable = cleanText(this.settings?.pdf2zhPath) || "pdf2zh";
+        try {
+            const runner = typeof this.processRunner === "function" ? this.processRunner : this.defaultProcessRunner?.bind(this);
+            if (typeof runner !== "function") throw new Error("pdf2zh 运行器不可用");
+            const result = await runner(executable, ["--help"], { signal: AbortSignal.timeout(15000) });
+            pdfOK = !result || result.code === 0;
+            pdfDetail = pdfOK ? "可执行" : `退出码 ${result?.code}`;
+        } catch (error) {
+            pdfDetail = errorMessage(error);
+        }
+        rows.push({ key: "pdf2zh", label: "pdf2zh 可执行文件", ok: pdfOK, detail: `${executable} · ${pdfDetail}` });
+        const secrets = Array.isArray(this.settings?.translationSecretNames) ? this.settings.translationSecretNames : [];
+        rows.push({ key: "secrets", label: "翻译密钥名称", ok: secrets.length > 0, detail: secrets.length ? secrets.join(", ") : "未配置（仅翻译时需要）" });
+        const itemCount = Array.isArray(this.library?.items) ? this.library.items.length : 0;
+        rows.push({ key: "items", label: "文库条目", ok: true, detail: `${itemCount} 篇` });
+        const bindingCount = Object.keys(this.bindings || {}).length;
+        rows.push({ key: "bindings", label: "论文文档绑定", ok: bindingCount > 0, detail: `${bindingCount} 篇` });
+        return {
+            rows,
+            checks: {
+                zotero: { ok: zoteroOK, detail: zoteroDetail },
+                pdf2zh: { ok: pdfOK, detail: pdfDetail, executable },
+                secrets: { ok: secrets.length > 0, names: secrets },
+                items: { count: itemCount },
+                bindings: { count: bindingCount }
+            }
+        };
+    }
+
+    async agentAttachmentImportPlan(items) {
+        const ledger = await this.attachmentLedgerData();
+        const entries = ledger?.entries || {};
+        const serverID = cleanText(this.library?.serverID);
+        const plan = [];
+        for (const item of items || []) {
+            if (!item?.key) continue;
+            const attachments = await this.itemFileAttachments(item);
+            for (const attachment of attachments) {
+                const attachmentKey = cleanText(attachment?.key || attachment?.data?.key);
+                if (!attachmentKey) continue;
+                const data = attachment.data || {};
+                const filename = cleanText(data.filename || data.title) || `${attachmentKey}.pdf`;
+                const previous = entries[this.attachmentLedgerKey(item.key, attachmentKey, serverID)] || null;
+                let action = previous?.assetPath ? "unchanged" : "import";
+                let hash = "";
+                let size = 0;
+                let error = "";
+                if (previous?.assetPath) {
+                    try {
+                        const source = await this.readZoteroAttachment(attachment);
+                        const bytes = source.bytes instanceof Uint8Array ? source.bytes : new Uint8Array(source.bytes || []);
+                        hash = this.attachmentBytesHash(bytes);
+                        size = bytes.byteLength;
+                        action = previous.hash !== hash || Number(previous.size) !== size ? "overwrite" : "unchanged";
+                    } catch (readError) {
+                        action = "failed";
+                        error = errorMessage(readError);
+                    }
+                }
+                plan.push({
+                    itemKey: item.key,
+                    itemTitle: itemTitle(item),
+                    attachmentKey,
+                    filename,
+                    contentType: cleanText(data.contentType),
+                    linkMode: cleanText(data.linkMode),
+                    previousAssetPath: cleanText(previous?.assetPath),
+                    action,
+                    hash,
+                    size,
+                    error
+                });
+            }
+        }
+        return plan;
+    }
+
+    agentLibraryCapabilitySpecs() {
+        const actions = ["list_items", "get_item", "list_collections", "statistics", "export_statistics_csv", "check_connection", "environment_check", "binding_check"];
+        const properties = {
+            action: { type: "string", enum: actions, description: actions.join(" | ") },
+            ...AGENT_LOCATOR_PROPERTIES,
+            query: { type: "string", description: "Search text for title, authors, year, tags, DOI, or item key." },
+            status: { type: "string", enum: ["all", "unset", ...READ_STATUSES], description: "Reading status filter for list_items." },
+            limit: { type: "integer", minimum: 1, maximum: 200 },
+            offset: { type: "integer", minimum: 0 },
+            collectionKey: { type: "string", description: "Filter list_items by Zotero collection key." }
+        };
+        return [
+            this.agentCapabilitySpec(
+                "zotero_library",
+                "Zotero library and diagnostics",
+                "Inspect the Zotero library: list_items (search/filter/paginate), get_item (metadata, binding, attachments, read state), list_collections, statistics, export_statistics_csv, check_connection, environment_check (Zotero/pdf2zh/secrets/items/bindings), binding_check. Args: {action, ...}. Single-item actions accept itemKey/doi/title/docId, or use the current bound document / Dock selection. Use refresh_library to refresh the cache.",
+                { properties, required: ["action"] },
+                (args) => this.runAgentCapability("zotero_library", actions, {
+                    list_items: async (a) => {
+                        const query = this.agentText(a.query, "query");
+                        const status = this.agentChoice(a.status ?? "all", "status", ["all", "unset", ...READ_STATUSES], { required: false }) || "all";
+                        const limit = this.agentNumber(a.limit, "limit", { integer: true, min: 1, max: 200 }) ?? 50;
+                        const offset = this.agentNumber(a.offset, "offset", { integer: true, min: 0 }) ?? 0;
+                        const collectionKey = this.agentText(a.collectionKey, "collectionKey");
+                        const normalizedQuery = agentTitleKey(query);
+                        const filtered = this.agentItems().filter((item) => {
+                            if (status !== "all") {
+                                const current = this.readStateFor(item.key).status || "unset";
+                                if (current !== status) return false;
+                            }
+                            if (collectionKey && !(Array.isArray(item.data?.collections) && item.data.collections.includes(collectionKey))) return false;
+                            if (normalizedQuery) {
+                                const tags = (item.data?.tags || []).map((tag) => cleanText(typeof tag === "string" ? tag : tag?.tag)).join(" ");
+                                const haystack = agentTitleKey(`${itemTitle(item)} ${itemAuthors(item)} ${itemYear(item)} ${tags} ${cleanText(item.data?.DOI || item.data?.doi)} ${item.key}`);
+                                if (!haystack.includes(normalizedQuery)) return false;
+                            }
+                            return true;
+                        });
+                        const page = filtered.slice(offset, offset + limit).map((item) => {
+                            const binding = this.bindings?.[this.bindingKey(item.key)] || null;
+                            const state = this.readStateFor(item.key);
+                            return {
+                                ...this.agentItemSummary(item),
+                                itemType: cleanText(item.data?.itemType),
+                                tags: (item.data?.tags || []).map((tag) => cleanText(typeof tag === "string" ? tag : tag?.tag)).filter(Boolean),
+                                collections: Array.isArray(item.data?.collections) ? item.data.collections : [],
+                                bound: !!(binding?.parentDocId || binding?.noteDocId),
+                                parentDocId: cleanText(binding?.parentDocId),
+                                noteDocId: cleanText(binding?.noteDocId),
+                                readState: { status: state.status, progress: state.progress },
+                                hasPdf: this.pdfAttachments(item).length > 0
+                            };
+                        });
+                        return {
+                            summary: `找到 ${filtered.length} 篇文献，返回 ${page.length} 篇`,
+                            data: { total: filtered.length, offset, limit, items: page },
+                            next: "使用 itemKey 调用其它能力；结果被截断时可增大 offset 或缩小查询。"
+                        };
+                    },
+                    get_item: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const data = item.data || {};
+                        const binding = this.bindings?.[this.bindingKey(item.key)] || null;
+                        const state = this.readStateFor(item.key);
+                        const attachments = (Array.isArray(item.attachments) ? item.attachments : []).map((attachment) => {
+                            const info = attachment.data || {};
+                            return {
+                                attachmentKey: cleanText(attachment.key),
+                                title: cleanText(info.title),
+                                filename: cleanText(info.filename),
+                                contentType: cleanText(info.contentType),
+                                linkMode: cleanText(info.linkMode),
+                                isPdf: info.contentType === "application/pdf" || /\.pdf$/i.test(info.filename || ""),
+                                isFile: this.isFileAttachment(attachment)
+                            };
+                        });
+                        return {
+                            summary: `${itemTitle(item)}（${item.key}）`,
+                            data: {
+                                item: {
+                                    ...this.agentItemSummary(item),
+                                    key: item.key,
+                                    itemType: cleanText(data.itemType),
+                                    publicationTitle: cleanText(data.publicationTitle),
+                                    publisher: cleanText(data.publisher),
+                                    date: cleanText(data.date),
+                                    url: cleanText(data.url),
+                                    abstractNote: cleanText(data.abstractNote),
+                                    tags: (data.tags || []).map((tag) => cleanText(typeof tag === "string" ? tag : tag?.tag)).filter(Boolean),
+                                    collections: Array.isArray(data.collections) ? data.collections : []
+                                },
+                                readState: { ...state, label: this.readStatusLabel(state) },
+                                binding: binding ? {
+                                    parentDocId: cleanText(binding.parentDocId),
+                                    noteDocId: cleanText(binding.noteDocId),
+                                    noteKey: cleanText(binding.noteKey),
+                                    library: cleanText(binding.library),
+                                    path: cleanText(binding.path),
+                                    stale: binding.stale === true,
+                                    zoteroDeleted: binding.zoteroDeleted === true
+                                } : null,
+                                attachments,
+                                manualRelations: this.manualRelationKeys(item.key)
+                            },
+                            next: "可继续调用 zotero_item、zotero_related、zotero_reading 或 zotero_citations 操作该文献。"
+                        };
+                    },
+                    list_collections: async () => {
+                        const collections = Array.isArray(this.library?.collections) ? this.library.collections : Object.values(this.library?.collectionObjects || {});
+                        const rows = collections.map((collection) => {
+                            const key = cleanText(collection?.key || collection?.data?.key);
+                            const name = cleanText(collection?.data?.name ?? collection?.name) || key;
+                            const parentKey = cleanText(collection?.data?.parentCollection ?? collection?.parentCollection);
+                            const count = (this.library?.items || []).filter((item) => Array.isArray(item.data?.collections) && item.data.collections.includes(key)).length;
+                            return { collectionKey: key, name, parentKey: parentKey === "false" ? "" : parentKey, itemCount: count };
+                        }).filter((row) => row.collectionKey);
+                        return {
+                            summary: `共 ${rows.length} 个分类`,
+                            data: { collections: rows },
+                            next: "可用 collectionKey 过滤 zotero_library list_items。"
+                        };
+                    },
+                    statistics: async () => {
+                        const stats = await this.collectStatistics();
+                        return {
+                            summary: `文库 ${stats.totals?.items || 0} 篇，已绑定论文文档 ${stats.totals?.boundPapers || 0} 篇`,
+                            data: stats,
+                            next: "如需文件，可调用 zotero_library export_statistics_csv。"
+                        };
+                    },
+                    export_statistics_csv: async () => {
+                        const stats = await this.collectStatistics();
+                        const result = await this.exportStatisticsCsv(stats);
+                        return {
+                            summary: `已导出统计 CSV：${result.path}（${result.rows} 行）`,
+                            data: result,
+                            next: "文件已写入思源数据目录；可将 path 告知用户。"
+                        };
+                    },
+                    check_connection: async () => {
+                        const result = await this.zoteroPage(`${USER_PREFIX}/items?limit=1`);
+                        if (!result?.serverID) throw agentFailure("failed", "Zotero 10+ required", "请确认本机 Zotero 已启动并启用本地 API（需要 Zotero 10+）。");
+                        return {
+                            summary: `Zotero 连接正常（文库 ID ${result.serverID}）`,
+                            data: { connected: true, serverID: cleanText(result.serverID) },
+                            next: "连接正常，可继续刷新或查询文库。"
+                        };
+                    },
+                    environment_check: async () => {
+                        const report = await this.agentEnvironmentReport();
+                        const failed = report.rows.filter((row) => !row.ok && !["secrets", "bindings"].includes(row.key));
+                        return {
+                            summary: failed.length ? `环境自检发现 ${failed.length} 项异常` : "环境自检完成，关键检查均通过",
+                            data: report,
+                            next: "根据 checks 中未通过的项修复配置；翻译密钥与绑定项在首次使用前为空属于正常情况。"
+                        };
+                    },
+                    binding_check: async () => {
+                        const issues = await this.inspectBindingIssues();
+                        const rows = issues.map((issue) => ({
+                            itemKey: issue.item?.key || issue.itemKey || "",
+                            title: itemTitle(issue.item),
+                            parentDocId: cleanText(issue.binding?.parentDocId),
+                            noteDocId: cleanText(issue.binding?.noteDocId),
+                            parentMissing: issue.inspection?.boundParentExists === false,
+                            noteMissing: issue.inspection?.boundNoteExists === false,
+                            path: cleanText(issue.binding?.path)
+                        }));
+                        return {
+                            summary: rows.length ? `发现 ${rows.length} 个失效绑定` : "未发现失效绑定",
+                            data: { issues: rows, count: rows.length },
+                            next: rows.length ? "可对具体条目调用 zotero_paper inspect_binding / recover_binding 进行恢复。" : "绑定状态正常。"
+                        };
+                    }
+                }, args)
+            )
+        ];
+    }
+
+    agentUiCapabilitySpecs() {
+        const actions = [
+            "open_dock", "open_resource_page", "open_settings", "open_environment_check", "open_onboarding", "open_secrets",
+            "open_binding_issues", "open_note_picker", "open_citation_selector", "open_citation_style_dialog", "open_export_dialog",
+            "open_import_dialog", "open_advanced_import_dialog", "open_item_edit_dialog", "open_related_dialog",
+            "open_reading_state_dialog", "open_translation_dialog", "open_move_library_dialog", "open_library_manager",
+            "open_statistics_dialog", "open_paper_database", "open_annotation_picker", "open_intake_dialog"
+        ];
+        const properties = {
+            action: { type: "string", enum: actions, description: actions.join(" | ") },
+            ...AGENT_LOCATOR_PROPERTIES,
+            itemKeys: { type: "array", items: { type: "string" }, description: "Multiple item keys for batch UI actions." },
+            items: { type: "array", items: { type: "object" }, description: "Multiple item locators for batch UI actions." },
+            name: { type: "string", description: "Paper library database name for open_paper_database." }
+        };
+        const opened = (summary, next, data = {}) => ({
+            status: "awaiting_user_action",
+            summary,
+            data: { opened: true, ...data },
+            next: next || "请在思源界面中继续操作；完成后可再调用对应能力读取或写入。"
+        });
+        return [
+            this.agentCapabilitySpec(
+                "zotero_ui",
+                "Open Zotero plugin UI entry points",
+                "Open plugin UI surfaces when a human needs to interact: dock, resource page, settings, environment check, onboarding, secrets variables, binding issues, note picker, citation selector/style, export/import dialogs, item edit, related, reading state, translation, move library, library manager, statistics, paper database, annotation picker, intake dialog. Prefer direct domain capabilities when the agent can complete the task without UI.",
+                { properties, required: ["action"] },
+                (args) => this.runAgentCapability("zotero_ui", actions, {
+                    open_dock: async () => {
+                        this.focusDock();
+                        return opened("已打开/聚焦 Zotero 文库面板", "可在面板中选择条目后继续使用其它能力。");
+                    },
+                    open_resource_page: async () => {
+                        this.openResourcePage();
+                        return opened("已打开 Zotero 资源页");
+                    },
+                    open_settings: async () => {
+                        if (typeof this.openSetting !== "function") throw agentFailure("unavailable", "当前宿主未提供插件设置入口", "请从思源插件设置中打开本插件设置。");
+                        await this.openSetting();
+                        return opened("已打开 Zotero 笔记插件设置");
+                    },
+                    open_environment_check: async () => {
+                        const pending = this.openEnvironmentCheck();
+                        if (pending && typeof pending.catch === "function") pending.catch((error) => this.notify?.(errorMessage(error), FAILURE_MESSAGE_MS));
+                        return opened("已打开环境自检对话框", "如需结构化结果，请直接调用 zotero_library environment_check。");
+                    },
+                    open_onboarding: async () => {
+                        this.openOnboarding();
+                        return opened("已打开使用引导");
+                    },
+                    open_secrets: async () => {
+                        this.openSecretsVariables();
+                        return opened("已尝试打开思源「密钥和变量」设置", "密钥值只能由用户在思源设置中填写；请不要向智能体提供密钥值。");
+                    },
+                    open_binding_issues: async () => {
+                        await this.openBindingIssueDialog();
+                        return opened("已打开失效绑定检查");
+                    },
+                    open_note_picker: async () => {
+                        this.openNotePicker();
+                        return opened("已打开笔记选择器", "如需直接创建或打开，可调用 zotero_paper open_note 并传入定位信息。");
+                    },
+                    open_citation_selector: async () => {
+                        this.openCitationSelector();
+                        return opened("已打开引用选择器", "如需直接插入，可调用 zotero_citations insert。");
+                    },
+                    open_citation_style_dialog: async () => {
+                        this.openCitationStyleDialog();
+                        return opened("已打开引用样式对话框", "如需直接切换，可调用 zotero_citations set_style。");
+                    },
+                    open_export_dialog: async () => {
+                        this.openExportDialog();
+                        return opened("已打开导出对话框", "如需直接导出，可调用 zotero_export document / citations。");
+                    },
+                    open_import_dialog: async () => {
+                        this.openImportDialog();
+                        return opened("已打开导入文献对话框", "如需直接导入，可调用 zotero_import papers。");
+                    },
+                    open_advanced_import_dialog: async () => {
+                        this.openAdvancedImportDialog();
+                        return opened("已打开检索 / PDF 导入对话框", "如需直接检索或解析 PDF，可调用 zotero_import lookup / import_identifier / extract_pdf。");
+                    },
+                    open_item_edit_dialog: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        this.openItemEditDialog(item);
+                        return opened(`已打开条目编辑对话框：${itemTitle(item)}`, "用户在界面保存后才写入 Zotero；如需智能体直接写入，请用 zotero_item update。", { itemKey: item.key });
+                    },
+                    open_related_dialog: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        this.openRelatedDialog(item);
+                        return opened(`已打开相关文献对话框：${itemTitle(item)}`, "如需直接操作，可用 zotero_related list/add/remove。", { itemKey: item.key });
+                    },
+                    open_reading_state_dialog: async (a) => {
+                        const items = await this.resolveAgentItems(a, { max: 100 });
+                        this.openReadingStateDialog(items.map((item) => item.key));
+                        return opened(`已打开阅读状态对话框（${items.length} 条）`, "如需直接设置，可用 zotero_reading set_state。", { itemKeys: items.map((item) => item.key) });
+                    },
+                    open_translation_dialog: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        this.openTranslationDialog(item);
+                        return opened(`已打开翻译对话框：${itemTitle(item)}`, "如需直接开始翻译，可用 translate_paper 或 zotero_translation submit。", { itemKey: item.key });
+                    },
+                    open_move_library_dialog: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const binding = this.bindings?.[this.bindingKey(item.key)];
+                        if (!binding?.parentDocId) throw agentFailure("not_found", "该文献尚未创建论文页，无法移动文库", "请先调用 zotero_paper open_home/open_note 创建论文页，或直接使用 zotero_item move_to_library。");
+                        this.openMoveLibraryDialog(item);
+                        return opened(`已打开移动文库对话框：${itemTitle(item)}`, "如需智能体直接移动，可用 zotero_item move_to_library。", { itemKey: item.key });
+                    },
+                    open_library_manager: async () => {
+                        this.openLibraryManager();
+                        return opened("已打开文献库管理器", "如需直接操作，可用 zotero_libraries list/create/set_default/open_database。");
+                    },
+                    open_statistics_dialog: async () => {
+                        this.openStatisticsDialog();
+                        return opened("已打开阅读统计对话框", "如需结构化数据，可用 zotero_library statistics。");
+                    },
+                    open_paper_database: async (a) => {
+                        const name = this.agentText(a.name, "name");
+                        await this.openPaperDatabase(name);
+                        return { summary: `已打开文献数据库${name ? `：${name}` : ""}`, data: { opened: true, name }, next: "数据库文档已在思源中打开。" };
+                    },
+                    open_annotation_picker: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const annotations = await this.fetchAnnotations(item);
+                        if (!annotations.length) throw agentFailure("not_found", "该文献没有可跳转的 PDF 标注", "可先用 zotero_item list_annotations 确认是否存在标注。");
+                        const pending = this.openAnnotationPicker(item);
+                        if (pending && typeof pending.catch === "function") pending.catch((error) => this.notify?.(errorMessage(error), FAILURE_MESSAGE_MS));
+                        return opened(`已打开标注选择器：${itemTitle(item)}（${annotations.length} 条）`, "如需直接跳转，可用 zotero_item open_annotation 并传入 annotationKey。", { itemKey: item.key, count: annotations.length });
+                    },
+                    open_intake_dialog: async () => {
+                        const result = await this.intakeNewPapers();
+                        const candidates = Number(result?.candidates) || 0;
+                        if (candidates > 0) {
+                            return opened(`已打开新增文献导入对话框（${candidates} 条候选）`, "如需智能体直接导入，可用 zotero_libraries intake_candidates 查询候选，再调用 intake 传入 keys。", { candidates });
+                        }
+                        return { summary: "没有待导入的新增文献或已更新基线", data: result || {}, next: "如需查看候选，可用 zotero_libraries intake_candidates。" };
+                    }
+                }, args)
+            )
+        ];
+    }
+
+
+    agentPaperCapabilitySpecs() {
+        const actions = ["open_home", "open_note", "refresh_metadata", "refresh_homepage", "inspect_binding", "recover_binding", "preview_note_sync", "sync_note", "auto_sync_notes", "apply_default_tags", "apply_default_tags_all"];
+        const properties = {
+            action: { type: "string", enum: actions, description: actions.join(" | ") },
+            ...AGENT_LOCATOR_PROPERTIES,
+            recoveryAction: { type: "string", enum: ["rebuild-note", "rebind-note", "rebuild-paper", "rebind-paper"], description: "Recovery action for recover_binding." }
+        };
+        const requireBinding = (item, withNote = false) => {
+            const binding = this.bindings?.[this.bindingKey(item.key)];
+            if (!binding?.parentDocId) {
+                throw agentFailure("not_found", `文献 ${item.key} 尚未绑定论文页`, "请先调用 zotero_paper open_home 或 open_note 创建论文页与 Note。");
+            }
+            if (withNote && !binding.noteDocId) {
+                throw agentFailure("not_found", `文献 ${item.key} 尚未绑定 Note`, "请先调用 zotero_paper open_note 创建或打开 Note。");
+            }
+            return binding;
+        };
+        return [
+            this.agentCapabilitySpec(
+                "zotero_paper",
+                "Paper homepage and Note lifecycle",
+                "Manage a paper's SiYuan homepage and Note: open_home, open_note, refresh_metadata (fresh Zotero metadata + homepage), refresh_homepage, inspect_binding, recover_binding (rebuild/rebind paper or Note), preview_note_sync (markdown + sanitized warnings + format losses), sync_note (write Note back to Zotero), auto_sync_notes, apply_default_tags, apply_default_tags_all. Locate by itemKey/doi/title/docId or current bound document/Dock selection.",
+                { properties, required: ["action"] },
+                (args) => this.runAgentCapability("zotero_paper", actions, {
+                    open_home: async (a) => {
+                        const target = "home";
+                        const item = await this.resolveAgentItem(a);
+                        const binding = this.bindings?.[this.bindingKey(item.key)];
+                        if (binding?.parentDocId) {
+                            const inspection = await this.inspectBindingDocuments(binding, item);
+                            if (!inspection.boundParentExists || !inspection.boundNoteExists) {
+                                const pending = this.openBindingRecovery(item, binding, inspection);
+                                if (pending && typeof pending.catch === "function") pending.catch((error) => this.notify?.(errorMessage(error), FAILURE_MESSAGE_MS));
+                                return {
+                                    status: "awaiting_user_action",
+                                    summary: `检测到 ${itemTitle(item)} 的绑定文档缺失，已打开恢复对话框`,
+                                    data: { itemKey: item.key, recoveryMode: inspection.recoveryMode, inspection },
+                                    next: "请用户在恢复对话框中选择动作；或直接调用 zotero_paper recover_binding 并指定 recoveryAction。"
+                                };
+                            }
+                        }
+                        const result = await this.createOrOpen(item, { openTarget: target });
+                        if (result?.status === "failed") throw agentFailure("failed", "无法创建或打开论文首页（请先在设置中选择笔记本）", "调用 zotero_settings update 设置 notebook 后重试。");
+                        if (result?.status === "recovery-required") throw agentFailure("failed", "论文绑定需要恢复", "调用 zotero_paper inspect_binding 查看详情，再调用 recover_binding。");
+                        return {
+                            summary: `已打开论文首页：${itemTitle(item)}`,
+                            data: { itemKey: item.key, ...result },
+                            next: "首页会自动刷新元数据；可继续调用 refresh_metadata 或 open_note。"
+                        };
+                    },
+                    open_note: async (a) => {
+                        const target = "note";
+                        const item = await this.resolveAgentItem(a);
+                        const binding = this.bindings?.[this.bindingKey(item.key)];
+                        if (binding?.parentDocId) {
+                            const inspection = await this.inspectBindingDocuments(binding, item);
+                            if (!inspection.boundParentExists || !inspection.boundNoteExists) {
+                                const pending = this.openBindingRecovery(item, binding, inspection);
+                                if (pending && typeof pending.catch === "function") pending.catch((error) => this.notify?.(errorMessage(error), FAILURE_MESSAGE_MS));
+                                return {
+                                    status: "awaiting_user_action",
+                                    summary: `检测到 ${itemTitle(item)} 的绑定文档缺失，已打开恢复对话框`,
+                                    data: { itemKey: item.key, recoveryMode: inspection.recoveryMode, inspection },
+                                    next: "请用户在恢复对话框中选择动作；或直接调用 zotero_paper recover_binding 并指定 recoveryAction。"
+                                };
+                            }
+                        }
+                        const result = await this.createOrOpen(item, { openTarget: target });
+                        if (result?.status === "failed") throw agentFailure("failed", "无法创建或打开 Note（请先在设置中选择笔记本）", "调用 zotero_settings update 设置 notebook 后重试。");
+                        if (result?.status === "recovery-required") throw agentFailure("failed", "论文绑定需要恢复", "调用 zotero_paper inspect_binding 查看详情，再调用 recover_binding。");
+                        return {
+                            summary: `已打开/创建 Note：${itemTitle(item)}`,
+                            data: { itemKey: item.key, ...result },
+                            next: "可继续调用 zotero_paper preview_note_sync 预览回传，再调用 sync_note 写回 Zotero。"
+                        };
+                    },
+                    refresh_metadata: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const result = await this.refreshMetadata(item, { notify: false });
+                        if (!result || result.status === "skipped") throw agentFailure("not_found", "无法刷新元数据：条目未绑定论文页或 Zotero 不可用", "请先创建论文页并确认 Zotero 已启动；可调用 zotero_paper open_home 后重试。");
+                        if (result.status === "failed") throw agentFailure("failed", result.error || "刷新元数据失败", "请检查 Zotero 连接后重试。");
+                        return {
+                            summary: `已刷新元数据与首页：${itemTitle(item)}`,
+                            data: { itemKey: item.key, ...result },
+                            next: "如需仅刷新首页内容而不拉取 Zotero 最新元数据，可调用 refresh_homepage。"
+                        };
+                    },
+                    refresh_homepage: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const result = await this.refreshHomepage(item, { fresh: true, notify: false });
+                        if (!result || result.status === "skipped") throw agentFailure("not_found", "无法刷新首页：条目未绑定论文页或 Zotero 不可用", "请先创建论文页并确认 Zotero 已启动后重试。");
+                        if (result.status === "failed") throw agentFailure("failed", result.error || "刷新首页失败", "请检查 Zotero 连接后重试。");
+                        return {
+                            summary: `已刷新论文首页：${itemTitle(item)}`,
+                            data: { itemKey: item.key, ...result },
+                            next: "首页受管区已更新，用户手写内容保持不变。"
+                        };
+                    },
+                    inspect_binding: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const binding = requireBinding(item);
+                        const inspection = await this.inspectBindingDocuments(binding, item);
+                        return {
+                            summary: inspection.boundParentExists && inspection.boundNoteExists ? "绑定文档完整" : "发现绑定文档缺失，需要恢复",
+                            data: {
+                                itemKey: item.key,
+                                title: itemTitle(item),
+                                binding: {
+                                    parentDocId: cleanText(binding.parentDocId),
+                                    noteDocId: cleanText(binding.noteDocId),
+                                    noteKey: cleanText(binding.noteKey),
+                                    path: cleanText(binding.path),
+                                    library: cleanText(binding.library)
+                                },
+                                inspection
+                            },
+                            next: inspection.boundParentExists && inspection.boundNoteExists ? "可调用 recover_binding 重新绑定或直接打开文档。" : "根据缺失情况调用 recover_binding，并选择 rebuild-note/rebind-note/rebuild-paper/rebind-paper。"
+                        };
+                    },
+                    recover_binding: async (a) => {
+                        const recoveryAction = this.agentChoice(a.recoveryAction, "recoveryAction", ["rebuild-note", "rebind-note", "rebuild-paper", "rebind-paper"], { required: true });
+                        const item = await this.resolveAgentItem(a);
+                        const binding = requireBinding(item);
+                        const inspection = await this.inspectBindingDocuments(binding, item);
+                        const result = await this.recoverBindingDocument(item, binding, recoveryAction, inspection);
+                        return {
+                            summary: `已执行绑定恢复（${recoveryAction}）：${itemTitle(item)}`,
+                            data: { itemKey: item.key, recoveryAction, binding: result },
+                            next: "可调用 zotero_paper inspect_binding 再次核对绑定文档是否完整。"
+                        };
+                    },
+                    preview_note_sync: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const binding = requireBinding(item, true);
+                        const preview = await this.prepareNoteSyncPreview(binding, item);
+                        const warnings = Array.isArray(preview.sanitized?.warnings) ? preview.sanitized.warnings : [];
+                        const losses = analyzeFormatLosses(preview.rawMarkdown, preview.convertedHTML);
+                        return {
+                            summary: `回传预览已生成：${itemTitle(item)}（${losses.length ? `可能丢失 ${losses.length} 类格式` : "未检测到已知格式丢失"}）`,
+                            data: {
+                                itemKey: item.key,
+                                noteDocId: binding.noteDocId,
+                                rawMarkdown: preview.rawMarkdown,
+                                markdown: preview.markdown,
+                                warnings,
+                                losses
+                            },
+                            next: "把 warnings/losses 告知用户；确认后调用 zotero_paper sync_note 写回 Zotero。"
+                        };
+                    },
+                    sync_note: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const binding = requireBinding(item, true);
+                        const preview = await this.prepareNoteSyncPreview(binding, item);
+                        try {
+                            await this.syncNote(item, binding, preview.sanitized?.html || "");
+                        } catch (error) {
+                            if (error?.status === 412) {
+                                throw agentFailure("conflict", "Zotero Note 版本冲突（412），未覆盖远端更新", "请重新 preview_note_sync，合并用户改动后再调用 sync_note。");
+                            }
+                            throw error;
+                        }
+                        binding.noteHash = stableHash(preview.markdown);
+                        await this.saveBinding(binding);
+                        return {
+                            summary: `已回传 Note 到 Zotero：${itemTitle(item)}`,
+                            data: { itemKey: item.key, noteDocId: binding.noteDocId, noteKey: cleanText(binding.noteKey) },
+                            next: "如需继续编辑，可在思源中修改 Note 后再次 preview_note_sync / sync_note。"
+                        };
+                    },
+                    auto_sync_notes: async () => {
+                        const result = await this.autoSyncNotes();
+                        const uploaded = Number(result?.uploaded) || 0;
+                        const failed = Number(result?.failed) || 0;
+                        return {
+                            summary: `自动回传完成：上传 ${uploaded} 篇${failed ? `，失败 ${failed} 篇` : ""}`,
+                            data: result && typeof result === "object" ? result : { uploaded, failed },
+                            next: failed ? "检查失败条目是否为 412 冲突或 Zotero 不可达，修复后重试。" : "自动回传检查已完成。"
+                        };
+                    },
+                    apply_default_tags: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const binding = requireBinding(item);
+                        const applied = await this.applyDefaultPaperTags(binding.parentDocId);
+                        return {
+                            summary: applied ? `已为论文页补充默认标签：${itemTitle(item)}` : "论文页已包含默认标签，无需变更",
+                            data: { itemKey: item.key, parentDocId: binding.parentDocId, applied: !!applied, tags: this.settings?.defaultPaperTags || "" },
+                            next: "如需修改默认标签，可先用 zotero_settings update 更新 defaultPaperTags，再调用 apply_default_tags_all。"
+                        };
+                    },
+                    apply_default_tags_all: async () => {
+                        const result = await this.applyDefaultPaperTagsToAll();
+                        return {
+                            summary: `已为 ${result.applied || 0} 篇论文文档应用默认标签${result.errors?.length ? `，失败 ${result.errors.length} 条` : ""}`,
+                            data: result,
+                            next: result.errors?.length ? "检查 errors 中失败的文档后重试。" : "默认标签已应用到全部绑定论文页。"
+                        };
+                    }
+                }, args)
+            )
+        ];
+    }
+
+    agentItemCapabilitySpecs() {
+        const actions = ["preview_delete", "delete", "open_pdf", "list_annotations", "open_annotation", "import_annotations", "open_in_zotero", "get_edit_fields", "update", "move_to_library", "remove_from_library"];
+        const properties = {
+            action: { type: "string", enum: actions, description: actions.join(" | ") },
+            ...AGENT_LOCATOR_PROPERTIES,
+            items: { type: "array", items: { type: "object" }, description: "Multiple item locators for batch operations." },
+            itemKeys: { type: "array", items: { type: "string" }, description: "Multiple item keys for batch operations." },
+            annotationKey: { type: "string", description: "Annotation key for open_annotation." },
+            fields: { type: "object", additionalProperties: { type: "string" }, description: "Zotero field key -> new text value for update (title, creators, date, publicationTitle, DOI, abstractNote, tags, ...)." },
+            expectedVersion: { type: "integer", minimum: 0, description: "Optional optimistic concurrency version from get_edit_fields." },
+            library: { type: "string", description: "Target paper library name for move_to_library / remove_from_library." }
+        };
+        const fieldValue = (loaded, spec) => {
+            if (spec.kind === "creators") return creatorsToText(loaded.data.creators);
+            if (spec.kind === "tags") return tagsToText(loaded.data.tags);
+            return String(loaded.data[spec.key] ?? "");
+        };
+        return [
+            this.agentCapabilitySpec(
+                "zotero_item",
+                "Zotero item actions",
+                "Act on Zotero items: preview_delete, delete (single or batch via itemKeys/items; opens the existing strong delete confirmation dialog and never deletes before user confirmation), open_pdf, list_annotations, open_annotation, import_annotations, open_in_zotero, get_edit_fields, update (PATCH fields with version protection), move_to_library, remove_from_library. Locate by itemKey/doi/title/docId or current bound document/Dock selection.",
+                { properties, required: ["action"] },
+                (args) => this.runAgentCapability("zotero_item", actions, {
+                    preview_delete: async (a) => {
+                        const items = await this.resolveAgentItems(a, { max: 100 });
+                        const rows = items.map((item) => ({ ...this.agentItemSummary(item), ...this.itemDeleteChildSummary(item) }));
+                        return {
+                            summary: `待删除预览：${rows.length} 条文献`,
+                            data: { items: rows },
+                            next: "确认无误后调用 zotero_item delete；会打开强二次确认对话框，用户在界面确认前不会删除。"
+                        };
+                    },
+                    delete: async (a) => {
+                        const items = await this.resolveAgentItems(a, { max: 100 });
+                        const dialog = this.openDeleteItemDialog(items);
+                        if (!dialog) throw agentFailure("failed", "无法打开删除确认对话框", "请确认列表非空且思源界面可用后重试。");
+                        return {
+                            status: "awaiting_confirmation",
+                            summary: `已打开删除确认对话框（${items.length} 条文献），等待用户确认`,
+                            data: { targets: items.map((item) => this.agentItemSummary(item)), count: items.length, requiresConfirmation: true },
+                            next: "等待用户在删除确认对话框中勾选确认项并逐字输入确认短语后点击删除；确认前不会向 Zotero 发送 DELETE。"
+                        };
+                    },
+                    open_pdf: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const result = await this.openItemPdf(item);
+                        if (result?.status === "aborted") throw agentFailure("not_found", "该文献没有可打开的 PDF 附件", "可先用 zotero_attachments list 检查附件。");
+                        return {
+                            summary: `已在 Zotero 中打开 PDF：${itemTitle(item)}`,
+                            data: { itemKey: item.key, ...(result || {}) },
+                            next: "如需读取标注，可调用 zotero_item list_annotations。"
+                        };
+                    },
+                    list_annotations: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const annotations = await this.fetchAnnotations(item);
+                        const rows = annotations.map((annotation) => {
+                            const data = annotation.data || {};
+                            const page = cleanText(data.pageLabel || data.annotationPageLabel) || (data.position?.pageIndex >= 0 ? String(data.position.pageIndex + 1) : "?");
+                            return {
+                                annotationKey: cleanText(annotation.key),
+                                attachmentKey: cleanText(annotation.attachmentKey),
+                                page,
+                                text: cleanText(data.annotationText || data.text || data.annotationType),
+                                comment: cleanText(data.annotationComment || data.comment),
+                                type: cleanText(data.annotationType),
+                                color: cleanText(data.color),
+                                uri: this.annotationUri(annotation)
+                            };
+                        });
+                        return {
+                            summary: rows.length ? `找到 ${rows.length} 条 PDF 标注` : "该文献没有 PDF 标注",
+                            data: { itemKey: item.key, annotations: rows, count: rows.length },
+                            next: rows.length ? "使用 annotationKey 调用 open_annotation 跳转，或调用 import_annotations 写入 Note。" : "如果标注在 Zotero 中尚未同步，请先在 Zotero 打开 PDF。"
+                        };
+                    },
+                    open_annotation: async (a) => {
+                        const annotationKey = this.agentText(a.annotationKey, "annotationKey", { required: true });
+                        const item = await this.resolveAgentItem(a);
+                        const annotations = await this.fetchAnnotations(item);
+                        const annotation = annotations.find((entry) => cleanText(entry.key) === annotationKey);
+                        if (!annotation) {
+                            throw agentFailure("not_found", `未找到标注 ${annotationKey}`, "先用 zotero_item list_annotations 获取可用的 annotationKey。", {
+                                availableAnnotationKeys: annotations.map((entry) => cleanText(entry.key)).filter(Boolean)
+                            });
+                        }
+                        const uri = this.annotationUri(annotation);
+                        let opened = false;
+                        try {
+                            opened = this.openZoteroUri(uri);
+                        } catch (error) {
+                            throw agentFailure("failed", `打开 Zotero 标注失败：${errorMessage(error)}`, "请确认思源桌面端允许打开 zotero:// 链接。");
+                        }
+                        if (!opened) throw agentFailure("failed", "无法打开 Zotero 标注链接", "请确认标注 URI 有效且思源桌面端可调用系统链接。");
+                        return {
+                            summary: `已在 Zotero 中跳转到标注 ${annotationKey}`,
+                            data: { itemKey: item.key, annotationKey, uri, page: cleanText(annotation.data?.pageLabel || annotation.data?.annotationPageLabel) },
+                            next: "标注已在 Zotero 中打开；如需插入笔记，可调用 import_annotations。"
+                        };
+                    },
+                    import_annotations: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const binding = this.bindings?.[this.bindingKey(item.key)];
+                        if (!binding?.noteDocId) throw agentFailure("not_found", "该文献尚未绑定 Note，无法导入标注", "请先调用 zotero_paper open_note 创建或打开 Note。");
+                        const result = await this.importAnnotations(item);
+                        if (result?.status === "aborted") throw agentFailure("not_found", "该文献没有可导入的 PDF 标注", "先在 Zotero 中创建标注后再重试。");
+                        const count = Number(result?.count);
+                        return {
+                            summary: Number.isFinite(count) ? `已导入 ${count} 条标注到 Note` : "已导入 PDF 标注到 Note",
+                            data: { itemKey: item.key, noteDocId: binding.noteDocId, count: Number.isFinite(count) ? count : null },
+                            next: "标注已写入 Note 的受管区块；可继续 preview_note_sync / sync_note 回传 Zotero。"
+                        };
+                    },
+                    open_in_zotero: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const uri = `zotero://select/library/items/${item.key}`;
+                        let opened = false;
+                        try {
+                            opened = this.openZoteroUri(uri);
+                        } catch (error) {
+                            throw agentFailure("failed", `打开 Zotero 条目失败：${errorMessage(error)}`, "请确认思源桌面端允许打开 zotero:// 链接。");
+                        }
+                        if (!opened) throw agentFailure("failed", "无法打开 Zotero 条目链接", "请确认条目 key 有效且思源桌面端可调用系统链接。");
+                        return {
+                            summary: `已在 Zotero 中选中条目：${itemTitle(item)}`,
+                            data: { itemKey: item.key, uri, opened: true },
+                            next: "Zotero 已定位到该条目。"
+                        };
+                    },
+                    get_edit_fields: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const loaded = await this.loadItemForEdit(item);
+                        const fields = loaded.fields.map((spec) => ({
+                            key: spec.key,
+                            label: this.t(spec.labelKey),
+                            kind: spec.kind,
+                            value: fieldValue(loaded, spec)
+                        }));
+                        return {
+                            summary: `已读取可编辑字段（${fields.length} 项，版本 ${loaded.version}）`,
+                            data: { itemKey: item.key, version: loaded.version, itemType: loaded.itemType, fields },
+                            next: "把要修改的字段放入 fields（字符串值，作者每行一人，标签逗号分隔）并调用 update；传入 expectedVersion 可避免覆盖并发修改。"
+                        };
+                    },
+                    update: async (a) => {
+                        const rawFields = this.agentPlainObject(a.fields, "fields", { required: true });
+                        const entries = Object.entries(rawFields);
+                        if (!entries.length) throw agentFailure("invalid_args", "fields 至少需要 1 个字段");
+                        const item = await this.resolveAgentItem(a);
+                        const loaded = await this.loadItemForEdit(item);
+                        const allowed = new Map(loaded.fields.map((spec) => [spec.key, spec]));
+                        const unknownKeys = entries.map(([key]) => key).filter((key) => !allowed.has(key));
+                        if (unknownKeys.length) {
+                            throw agentFailure("invalid_args", `不支持编辑字段：${unknownKeys.join(", ")}`, `可用字段：${[...allowed.keys()].join(", ")}；可先调用 get_edit_fields 查看当前字段与值。`, { allowedFields: [...allowed.keys()] });
+                        }
+                        const values = {};
+                        loaded.fields.forEach((spec) => { values[spec.key] = fieldValue(loaded, spec); });
+                        entries.forEach(([key, value]) => {
+                            if (typeof value !== "string") throw agentFailure("invalid_args", `fields.${key} 必须是字符串`);
+                            values[key] = value;
+                        });
+                        const patch = itemEditPatch(loaded, values);
+                        if (!Object.keys(patch).length) {
+                            return {
+                                summary: "字段没有变化，未写入 Zotero",
+                                data: { itemKey: item.key, changed: false, changedFields: [] },
+                                next: "如需修改，请传入与当前值不同的 fields 后重试。"
+                            };
+                        }
+                        const expectedVersion = this.agentNumber(a.expectedVersion, "expectedVersion", { integer: true, min: 0 });
+                        if (expectedVersion !== undefined && expectedVersion !== loaded.version) {
+                            throw agentFailure("conflict", `条目版本不匹配：当前版本 ${loaded.version}，请求版本 ${expectedVersion}`, "请先调用 get_edit_fields 重新读取最新字段与版本后再更新。");
+                        }
+                        let result;
+                        try {
+                            result = await this.writeItemEdit(item.key, expectedVersion ?? loaded.version, patch);
+                        } catch (error) {
+                            if (error?.status === 412) {
+                                throw agentFailure("conflict", "Zotero 条目在读取后已被修改（412），未写入", "请先调用 get_edit_fields 重新读取最新字段，合并后再重试 update。");
+                            }
+                            throw error;
+                        }
+                        if (result?.status === "unchanged") {
+                            return { summary: "字段没有变化，未写入 Zotero", data: { itemKey: item.key, changed: false }, next: "无需继续操作。" };
+                        }
+                        return {
+                            summary: `已更新 Zotero 条目：${itemTitle(item)}`,
+                            data: { itemKey: item.key, changed: true, changedFields: Object.keys(patch), version: result?.item?.version ?? loaded.version + 1, item: this.agentItemSummary(result?.item || item) },
+                            next: "首页元数据已同步刷新；如需撤销，可再次 update 传回旧值。"
+                        };
+                    },
+                    move_to_library: async (a) => {
+                        const libraryName = this.agentText(a.library, "library", { required: true });
+                        const item = await this.resolveAgentItem(a);
+                        const binding = this.bindings?.[this.bindingKey(item.key)];
+                        if (!binding?.parentDocId) throw agentFailure("not_found", "该文献尚未创建论文页，无法移动文库", "请先调用 zotero_paper open_home/open_note 创建论文页后再移动。");
+                        const available = Array.isArray(this.settings?.paperLibraries) && this.settings.paperLibraries.length ? this.settings.paperLibraries : [...DEFAULT_SETTINGS.paperLibraries];
+                        if (!available.includes(libraryName)) {
+                            throw agentFailure("invalid_args", `文库「${libraryName}」不存在`, `可用文库：${available.join(", ")}；可先用 zotero_libraries create 创建。`, { availableLibraries: available });
+                        }
+                        const previous = binding.library || this.settings?.defaultPaperLibrary || DEFAULT_SETTINGS.defaultPaperLibrary;
+                        if (previous !== libraryName) await this.removePaperFromLibrary(item, previous);
+                        binding.library = libraryName;
+                        await this.saveBinding(binding);
+                        await this.syncPaperDatabase(item, libraryName);
+                        return {
+                            summary: `已将「${itemTitle(item)}」移动到文献库：${libraryName}`,
+                            data: { itemKey: item.key, previousLibrary: previous, library: libraryName },
+                            next: "数据库行已同步到目标文献库。"
+                        };
+                    },
+                    remove_from_library: async (a) => {
+                        const libraryName = this.agentText(a.library, "library", { required: true });
+                        const item = await this.resolveAgentItem(a);
+                        const removed = await this.removePaperFromLibrary(item, libraryName);
+                        if (!removed) throw agentFailure("not_found", `条目不在文献库「${libraryName}」中，或该文献库/数据库不存在`, "可先用 zotero_libraries list 查看可用文献库；如需迁移请用 move_to_library。");
+                        return {
+                            summary: `已从文献库「${libraryName}」移除数据库行：${itemTitle(item)}`,
+                            data: { itemKey: item.key, library: libraryName, removed: true },
+                            next: "仅移除了该文献库的数据库行，未删除论文页或 Zotero 条目。"
+                        };
+                    }
+                }, args)
+            )
+        ];
+    }
+
+    agentDocumentId(args = {}, options = {}) {
+        const { required = true } = options;
+        const explicit = this.agentText(args.docId, "docId");
+        let active = "";
+        try { active = cleanText(this.getExportEditor?.()?.protyle?.block?.rootID); } catch {}
+        const docId = explicit || active;
+        if (!docId && required) throw agentFailure("invalid_args", "未提供 docId，且当前没有打开的文档", "请传入 docId，或在思源中打开目标文档后重试。");
+        return docId;
+    }
+
+    async agentCitationSites(docId) {
+        const rows = await this.request("/api/query/sql", {
+            stmt: `SELECT id, markdown FROM blocks WHERE root_id = '${sqlQuote(docId)}' AND markdown LIKE '%zotero://select/library/items/%'`
+        });
+        const sites = [];
+        for (const row of Array.isArray(rows) ? rows : []) {
+            const blockId = cleanText(row?.id);
+            for (const link of findCitationLinks(row?.markdown || "")) {
+                if (/[?&]bib=1\b/.test(link.href)) continue;
+                if (!this.citationCardEligible(link.href)) continue;
+                const keys = this.citationLinkKeys(link.href);
+                if (!keys.length) continue;
+                sites.push({
+                    blockId,
+                    text: unescapeCitationLabel(link.label),
+                    href: link.href,
+                    keys,
+                    form: this.citationLinkForm(link.href)
+                });
+            }
+        }
+        return sites;
+    }
+
+    async resolveAgentCitationAnchor(args = {}, docId) {
+        const blockIdArg = this.agentText(args.blockId, "blockId");
+        let wantedKeys = [];
+        if (args.itemKeys !== undefined) {
+            wantedKeys = this.agentStringList(args.itemKeys, "itemKeys", { max: 50 });
+        } else if (["itemKey", "doi", "title", "items"].some((key) => args[key] !== undefined && args[key] !== null && args[key] !== "")) {
+            const items = await this.resolveAgentItems(args, { max: 50 });
+            wantedKeys = items.map((item) => item.key);
+        }
+        if (!blockIdArg && !wantedKeys.length) {
+            throw agentFailure("invalid_args", "需要 blockId，或 itemKeys/items 指定引用条目", "可先调用 zotero_citations list_sites 获取 blockId 与 keys。");
+        }
+        const sites = await this.agentCitationSites(docId);
+        const normalizeKeys = (keys) => [...new Set(keys)].sort().join(",");
+        const candidateView = (site) => ({ blockId: site.blockId, itemKeys: site.keys, text: site.text, form: site.form });
+        let pool = sites;
+        if (blockIdArg) {
+            pool = pool.filter((site) => site.blockId === blockIdArg);
+            if (!pool.length) throw agentFailure("not_found", `文档中未找到包含引用的块 ${blockIdArg}`, "可先调用 zotero_citations list_sites 获取 blockId 与引用信息。");
+        }
+        if (wantedKeys.length) {
+            const wanted = normalizeKeys(wantedKeys);
+            pool = pool.filter((site) => normalizeKeys(site.keys) === wanted);
+            if (!pool.length) throw agentFailure("not_found", `未找到引用条目 ${wantedKeys.join(", ")} 对应的引用`, "请核对 itemKeys，或先用 zotero_citations list_sites 查看现有引用。");
+        }
+        if (!blockIdArg) {
+            const blocks = [...new Set(pool.map((site) => site.blockId))];
+            if (blocks.length > 1) {
+                throw agentFailure("ambiguous", `匹配到 ${blocks.length} 个引用块，无法确定目标`, "请从 data.candidates 中选择 blockId 后重试；不要自行猜测。", {
+                    candidates: pool.map(candidateView)
+                });
+            }
+        }
+        if (pool.length > 1) {
+            throw agentFailure("ambiguous", `块 ${blockIdArg || pool[0].blockId} 中有 ${pool.length} 处匹配的引用，无法确定目标`, "请提供更精确的 blockId 或 itemKeys；不要自行猜测。", {
+                candidates: pool.map(candidateView)
+            });
+        }
+        const site = pool[0];
+        return { docId, blockId: site.blockId, keys: [...site.keys], text: site.text, href: site.href, form: site.form };
+    }
+
+    agentTranslationJob(itemKey) {
+        const job = this.translationJobs?.get?.(itemKey);
+        if (!job) return null;
+        const result = job.result && typeof job.result === "object"
+            ? { key: cleanText(job.result.key), exists: job.result.exists === true }
+            : null;
+        return {
+            itemKey,
+            status: cleanText(job.status),
+            mode: cleanText(job.mode),
+            error: cleanText(job.error),
+            progress: Number.isFinite(Number(job.progress)) ? Number(job.progress) : null,
+            message: cleanText(job.message),
+            queuePosition: job.queuePosition ?? null,
+            result
+        };
+    }
+
+    agentReadLocalPdf(args = {}) {
+        const rawPath = this.agentText(args.path, "path", { required: true });
+        const fs = this.nodeRequire("fs");
+        const path = this.nodeRequire("path");
+        let stat;
+        try {
+            stat = fs.statSync(rawPath);
+        } catch (error) {
+            throw agentFailure("not_found", `无法读取 PDF 文件：${errorMessage(error)}`, "请确认 path 是本机可读的 PDF 文件路径。");
+        }
+        if (typeof stat?.isFile === "function" && !stat.isFile()) {
+            throw agentFailure("invalid_args", "path 不是文件", "请传入 PDF 文件路径而不是目录。");
+        }
+        if (Number(stat?.size || 0) > 64 * 1024 * 1024) {
+            throw agentFailure("invalid_args", "PDF 超过 64 MiB 限制", "请压缩或拆分 PDF 后重试。");
+        }
+        let bytes;
+        try {
+            bytes = new Uint8Array(fs.readFileSync(rawPath));
+        } catch (error) {
+            throw agentFailure("failed", `读取 PDF 失败：${errorMessage(error)}`, "请检查文件权限后重试。");
+        }
+        return { bytes, filename: path.basename(rawPath), path: rawPath };
+    }
+
+    agentAttachmentsCapabilitySpecs() {
+        const actions = ["list", "preview_import", "import", "ledger"];
+        const properties = {
+            action: { type: "string", enum: actions, description: actions.join(" | ") },
+            ...AGENT_LOCATOR_PROPERTIES,
+            items: { type: "array", items: { type: "object" }, description: "Multiple item locators." },
+            itemKeys: { type: "array", items: { type: "string" }, description: "Multiple item keys." }
+        };
+        const hasLocator = (a) => ["itemKey", "doi", "title", "docId", "items", "itemKeys"].some((key) => a[key] !== undefined && a[key] !== null && a[key] !== "");
+        const countPlan = (plan) => {
+            const counts = { import: 0, overwrite: 0, unchanged: 0, failed: 0, total: plan.length };
+            plan.forEach((entry) => {
+                if (Object.prototype.hasOwnProperty.call(counts, entry?.action)) counts[entry.action] += 1;
+            });
+            return counts;
+        };
+        const runImport = async (items) => {
+            const results = [];
+            for (const item of items) {
+                const outcome = await this.importItemAttachments(item);
+                results.push({ itemKey: item.key, title: itemTitle(item), ...(outcome || {}) });
+            }
+            return results;
+        };
+        return [
+            this.agentCapabilitySpec(
+                "zotero_attachments",
+                "Zotero attachments and SiYuan asset import",
+                "List Zotero file attachments, preview the attachment import plan, import attachments into SiYuan assets, and read the attachment ledger. Overwrite imports (hash/size changed against ledger) require the user's strong confirmation dialog before anything is uploaded or deleted. Locate by itemKey/doi/title/docId or current bound document/Dock selection; batch via items/itemKeys.",
+                { properties, required: ["action"] },
+                (args) => this.runAgentCapability("zotero_attachments", actions, {
+                    list: async (a) => {
+                        const items = await this.resolveAgentItems(a, { max: 100 });
+                        const ledger = await this.attachmentLedgerData();
+                        const entries = ledger?.entries || {};
+                        const serverID = cleanText(this.library?.serverID);
+                        const attachments = [];
+                        for (const item of items) {
+                            const list = await this.itemFileAttachments(item);
+                            for (const attachment of list) {
+                                const data = attachment.data || {};
+                                const attachmentKey = cleanText(attachment.key || data.key);
+                                if (!attachmentKey) continue;
+                                const ledgerEntry = entries[this.attachmentLedgerKey(item.key, attachmentKey, serverID)] || null;
+                                const filename = cleanText(data.filename || data.title) || attachmentKey;
+                                const isPdf = cleanText(data.contentType) === "application/pdf" || /\.pdf$/i.test(filename);
+                                const translated = ledgerEntry?.translation === true || isTranslationFilename(`${data.title || ""} ${data.filename || ""}`);
+                                attachments.push({
+                                    itemKey: item.key,
+                                    itemTitle: itemTitle(item),
+                                    attachmentKey,
+                                    filename,
+                                    title: cleanText(data.title),
+                                    contentType: cleanText(data.contentType),
+                                    linkMode: cleanText(data.linkMode),
+                                    isPdf,
+                                    translated,
+                                    ledger: ledgerEntry ? {
+                                        assetPath: cleanText(ledgerEntry.assetPath),
+                                        filename: cleanText(ledgerEntry.filename),
+                                        size: Number(ledgerEntry.size) || 0,
+                                        hash: cleanText(ledgerEntry.hash),
+                                        importedAt: Number(ledgerEntry.importedAt) || 0,
+                                        translation: ledgerEntry.translation === true
+                                    } : null
+                                });
+                            }
+                        }
+                        return {
+                            summary: attachments.length ? `找到 ${attachments.length} 个文件附件（${items.length} 条文献）` : "没有找到文件附件",
+                            data: { items: items.map((item) => this.agentItemSummary(item)), attachments, count: attachments.length },
+                            next: attachments.length ? "可调用 preview_import 查看导入计划；覆盖导入会要求用户强确认。" : "若附件在 Zotero 中尚未同步，请先在 Zotero 打开该条目。"
+                        };
+                    },
+                    preview_import: async (a) => {
+                        const items = await this.resolveAgentItems(a, { max: 100 });
+                        const plan = await this.agentAttachmentImportPlan(items);
+                        const counts = countPlan(plan);
+                        return {
+                            summary: plan.length ? `导入计划：新增 ${counts.import}，覆盖 ${counts.overwrite}，未变化 ${counts.unchanged}${counts.failed ? `，读取失败 ${counts.failed}` : ""}` : "没有可导入的文件附件",
+                            data: { plan, counts, items: items.map((item) => this.agentItemSummary(item)) },
+                            next: counts.overwrite ? "计划包含覆盖导入项；调用 import 时会先打开强确认对话框，用户确认前不会上传或替换任何资源。" : "确认计划后可调用 zotero_attachments import 执行导入。"
+                        };
+                    },
+                    import: async (a) => {
+                        const items = await this.resolveAgentItems(a, { max: 100 });
+                        const plan = await this.agentAttachmentImportPlan(items);
+                        if (!plan.length) throw agentFailure("not_found", "没有可导入的文件附件", "请先在 Zotero 中为该文献添加附件，或刷新文库后重试。");
+                        const counts = countPlan(plan);
+                        const overwrite = plan.filter((entry) => entry.action === "overwrite");
+                        if (overwrite.length) {
+                            const dialog = this.openStrongConfirmDialog({
+                                title: "确认覆盖导入",
+                                warningTitle: "覆盖导入会替换思源中已有的附件资源",
+                                warningDetail: `${overwrite.length} 个附件的哈希或大小与台账记录不同，覆盖导入会上传新文件并删除旧资源。`,
+                                warningNote: "确认前不会上传或删除任何思源资源；取消则全部不执行。",
+                                targets: overwrite.map((entry) => ({ title: `${entry.itemTitle} · ${entry.filename}`, key: entry.attachmentKey })),
+                                checkLabel: "我已确认要覆盖导入上述附件，并了解旧资源会被替换。",
+                                phrase: "覆盖导入",
+                                phraseLabel: "请输入「覆盖导入」以确认",
+                                confirmLabel: "确认覆盖导入",
+                                runningLabel: "正在导入…",
+                                successMessage: (results) => {
+                                    const list = Array.isArray(results) ? results : [];
+                                    const imported = list.reduce((sum, row) => sum + (Number(row.imported) || 0), 0);
+                                    const failed = list.reduce((sum, row) => sum + (Number(row.failed) || 0), 0);
+                                    return `覆盖导入完成：新增或更新 ${imported}${failed ? `，失败 ${failed}` : ""}`;
+                                },
+                                onConfirm: () => runImport(items)
+                            });
+                            if (!dialog) throw agentFailure("failed", "无法打开覆盖导入确认对话框", "请确认插件界面可用后重试。");
+                            return {
+                                status: "awaiting_confirmation",
+                                summary: `已打开覆盖导入确认对话框（${overwrite.length} 个附件），等待用户确认`,
+                                data: {
+                                    targets: overwrite.map((entry) => ({ itemKey: entry.itemKey, attachmentKey: entry.attachmentKey, filename: entry.filename })),
+                                    counts,
+                                    phrase: "覆盖导入",
+                                    requiresConfirmation: true
+                                },
+                                next: "等待用户在强确认对话框中勾选并逐字输入「覆盖导入」后确认；确认前不会上传或删除任何思源资源。"
+                            };
+                        }
+                        const results = await runImport(items);
+                        const imported = results.reduce((sum, row) => sum + (Number(row.imported) || 0), 0);
+                        const skipped = results.reduce((sum, row) => sum + (Number(row.skipped) || 0), 0);
+                        const failed = results.reduce((sum, row) => sum + (Number(row.failed) || 0), 0);
+                        return {
+                            summary: `附件导入完成：新增或更新 ${imported}，未变化 ${skipped}${failed ? `，失败 ${failed}` : ""}`,
+                            data: { results, imported, skipped, failed, plan },
+                            next: failed ? "检查 results 中 failed 项的错误信息后重试。" : "附件已写入思源 assets 目录并记录台账。"
+                        };
+                    },
+                    ledger: async (a) => {
+                        const ledger = await this.attachmentLedgerData();
+                        let rows = Object.entries(ledger?.entries || {}).map(([ledgerKey, entry]) => ({
+                            ledgerKey,
+                            serverID: cleanText(entry?.serverID),
+                            itemKey: cleanText(entry?.itemKey),
+                            attachmentKey: cleanText(entry?.attachmentKey),
+                            assetPath: cleanText(entry?.assetPath),
+                            filename: cleanText(entry?.filename),
+                            size: Number(entry?.size) || 0,
+                            hash: cleanText(entry?.hash),
+                            translation: entry?.translation === true,
+                            importedAt: Number(entry?.importedAt) || 0
+                        }));
+                        if (hasLocator(a)) {
+                            const items = await this.resolveAgentItems(a, { max: 100 });
+                            const keys = new Set(items.map((item) => item.key));
+                            rows = rows.filter((row) => keys.has(row.itemKey));
+                        }
+                        return {
+                            summary: rows.length ? `台账共 ${rows.length} 条附件记录` : "附件台账为空",
+                            data: { entries: rows, count: rows.length },
+                            next: rows.length ? "assetPath 为思源 assets 相对路径，可用于核对或引用。" : "调用 zotero_attachments import 后才会产生台账记录。"
+                        };
+                    }
+                }, args)
+            )
+        ];
+    }
+
+    agentRelatedCapabilitySpecs() {
+        const actions = ["list", "add", "remove", "refresh", "write_back"];
+        const properties = {
+            action: { type: "string", enum: actions, description: actions.join(" | ") },
+            ...AGENT_LOCATOR_PROPERTIES,
+            items: { type: "array", items: { type: "object" }, description: "Multiple item locators for write_back." },
+            itemKeys: { type: "array", items: { type: "string" }, description: "Multiple item keys for write_back." },
+            target: { type: "object", properties: AGENT_LOCATOR_PROPERTIES, description: "Target item locator for add/remove." },
+            targetItemKey: { type: "string", description: "Target item key for add/remove." },
+            targetDoi: { type: "string", description: "Target DOI for add/remove." },
+            targetTitle: { type: "string", description: "Target title for add/remove." },
+            limit: { type: "integer", minimum: 1, maximum: 50, description: "Maximum related candidates for list." }
+        };
+        const resolveTarget = async (a) => {
+            const explicit = ["targetItemKey", "targetDoi", "targetTitle"].some((key) => a[key] !== undefined && a[key] !== null && a[key] !== "")
+                || (a.target && typeof a.target === "object" && !Array.isArray(a.target));
+            if (!explicit) throw agentFailure("invalid_args", "缺少目标文献定位信息", "请传入 targetItemKey、targetDoi、targetTitle 或 target 对象。");
+            return this.resolveAgentTargetItem(a);
+        };
+        return [
+            this.agentCapabilitySpec(
+                "zotero_related",
+                "Zotero related papers",
+                "Inspect and edit related-paper candidates: list (Zotero relations + manual links + citation co-occurrence + similarity), add/remove manual relation (also writes managed relation link blocks), refresh related sections in paper homepage/Note, and write_back manual relations to Zotero related field when relatedWriteBack setting is enabled. Locate by itemKey/doi/title/docId or current bound document/Dock selection; target via target* fields.",
+                { properties, required: ["action"] },
+                (args) => this.runAgentCapability("zotero_related", actions, {
+                    list: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const limit = this.agentNumber(a.limit, "limit", { integer: true, min: 1, max: 50 });
+                        const candidates = await this.relatedCandidates(item, limit ? { limit } : {});
+                        const rows = candidates.map((candidate) => ({
+                            ...this.agentItemSummary(candidate.item),
+                            types: Array.isArray(candidate.types) ? candidate.types : [],
+                            score: Number(candidate.score) || 0,
+                            shared: candidate.shared || {},
+                            manual: (candidate.types || []).includes("manual")
+                        }));
+                        return {
+                            summary: rows.length ? `找到 ${rows.length} 篇相关文献` : "未找到相关文献候选",
+                            data: { itemKey: item.key, candidates: rows, manualKeys: this.manualRelationKeys(item.key), count: rows.length },
+                            next: rows.length ? "可用目标定位调用 add 建立关联，或 remove 移除手动关联。" : "可放宽相关文献相似度阈值，或用 add 手动关联已存在的条目。"
+                        };
+                    },
+                    add: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const target = await resolveTarget(a);
+                        if (item.key === target.key) throw agentFailure("invalid_args", "不能把文献关联到自身", "请选择另一篇文献作为 target。");
+                        const outcome = await this.linkDocuments(item, target);
+                        const conflict = outcome?.status === "conflict";
+                        return {
+                            summary: conflict ? `已建立本地关联，但互链块被手改过未覆盖：${itemTitle(item)} ↔ ${itemTitle(target)}` : `已关联：${itemTitle(item)} ↔ ${itemTitle(target)}`,
+                            data: { itemKey: item.key, targetKey: target.key, ...(outcome || {}) },
+                            next: conflict ? "请检查相关文献互链块是否被手动修改；可调用 refresh 重新生成受管相关文献区。" : "关联已写入页面互链块并会在相关文献候选中显示。"
+                        };
+                    },
+                    remove: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const target = await resolveTarget(a);
+                        if (item.key === target.key) throw agentFailure("invalid_args", "不能移除文献与自身的关联", "请选择另一篇文献作为 target。");
+                        const linked = this.manualRelationKeys(item.key).includes(target.key) || this.manualRelationKeys(target.key).includes(item.key);
+                        if (!linked) throw agentFailure("not_found", `「${itemTitle(item)}」与「${itemTitle(target)}」之间没有手动关联`, "可先调用 zotero_related list 查看现有候选与 manual 标记。");
+                        const outcome = await this.removeManualRelation(item.key, target.key);
+                        const refreshes = [];
+                        for (const subject of [item, target]) {
+                            if (!this.bindings?.[this.bindingKey(subject.key)]?.parentDocId) continue;
+                            try {
+                                refreshes.push({ itemKey: subject.key, ...(await this.refreshRelated(subject)) });
+                            } catch (error) {
+                                refreshes.push({ itemKey: subject.key, status: "failed", error: errorMessage(error) });
+                            }
+                        }
+                        return {
+                            summary: `已移除手动关联：${itemTitle(item)} ↔ ${itemTitle(target)}`,
+                            data: { itemKey: item.key, targetKey: target.key, ...(outcome || {}), refreshes },
+                            next: "相关文献受管区已刷新；如页面互链块仍需清理，请在思源中手动删除对应块。"
+                        };
+                    },
+                    refresh: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const outcome = await this.refreshRelated(item);
+                        if (!outcome || outcome.status === "aborted") throw agentFailure("not_found", `文献 ${item.key} 尚未绑定论文页`, "请先调用 zotero_paper open_home/open_note 创建论文页后重试。");
+                        const writeBack = Array.isArray(outcome.writeBack) ? outcome.writeBack : [];
+                        const conflicts = writeBack.filter((entry) => entry?.status === "conflict").length;
+                        const failures = writeBack.filter((entry) => entry?.status === "failed").length;
+                        return {
+                            summary: `已刷新相关文献区：${itemTitle(item)}`,
+                            data: { itemKey: item.key, ...outcome },
+                            next: conflicts ? "Zotero 相关文献回写遇到版本冲突（412），请在 Zotero 中确认后重试 write_back。" : failures ? "部分相关文献回写失败，可稍后重试 write_back。" : "相关文献区已更新，用户手写内容未改动。"
+                        };
+                    },
+                    write_back: async (a) => {
+                        const items = await this.resolveAgentItems(a, { max: 100 });
+                        if (!this.settings?.relatedWriteBack) {
+                            return {
+                                summary: "相关文献回写未启用，未写入 Zotero",
+                                data: { enabled: false, outcomes: [], itemKeys: items.map((item) => item.key) },
+                                next: "可先调用 zotero_settings get 查看设置，再用 zotero_settings update 将 relatedWriteBack 设为 true 后重试。"
+                            };
+                        }
+                        const outcomes = await this.writeBackRelatedItems(items);
+                        const written = outcomes.filter((entry) => entry.status === "written").length;
+                        const conflicts = outcomes.filter((entry) => entry.status === "conflict").length;
+                        const failed = outcomes.filter((entry) => entry.status === "failed").length;
+                        const skipped = outcomes.filter((entry) => ["skipped", "disabled"].includes(entry.status)).length;
+                        return {
+                            summary: `相关文献回写完成：写入 ${written}${conflicts ? `，冲突 ${conflicts}` : ""}${failed ? `，失败 ${failed}` : ""}${skipped ? `，跳过 ${skipped}` : ""}`,
+                            data: { enabled: true, outcomes },
+                            next: conflicts ? "冲突条目在 Zotero 中被修改过（412）；请重新刷新相关文献后再试。" : failed ? "失败条目可稍后重试；请确认 Zotero 本地写入授权有效。" : "手动关联已合并写入 Zotero 条目的 related 字段。"
+                        };
+                    }
+                }, args)
+            )
+        ];
+    }
+
+    agentReadingCapabilitySpecs() {
+        const actions = ["get_state", "set_state", "set_state_batch", "refresh_state", "sync_progress", "sync_library_progress"];
+        const properties = {
+            action: { type: "string", enum: actions, description: actions.join(" | ") },
+            ...AGENT_LOCATOR_PROPERTIES,
+            items: { type: "array", items: { type: "object" }, description: "Multiple item locators." },
+            itemKeys: { type: "array", items: { type: "string" }, description: "Multiple item keys." },
+            status: { type: ["string", "null"], enum: ["", ...READ_STATUSES], description: "Reading status; empty string clears." },
+            progress: { type: ["number", "null"], minimum: 0, maximum: 100, description: "Reading progress 0-100; null clears." }
+        };
+        const readPatch = (a) => {
+            const patch = {};
+            const hasStatus = Object.prototype.hasOwnProperty.call(a, "status");
+            const hasProgress = Object.prototype.hasOwnProperty.call(a, "progress");
+            if (!hasStatus && !hasProgress) throw agentFailure("invalid_args", "至少提供 status 或 progress", "status 可选 unread / reading / read / shelved / 空字符串；progress 为 0–100 或 null。");
+            if (hasStatus) {
+                const raw = a.status === null ? "" : this.agentText(a.status, "status");
+                if (raw && !READ_STATUSES.includes(raw)) throw agentFailure("invalid_args", `status 必须是 ${READ_STATUSES.join(" / ")} 或空字符串`, "请使用有效阅读状态。");
+                patch.status = raw;
+            }
+            if (hasProgress) {
+                patch.progress = this.agentNumber(a.progress, "progress", { nullable: true, integer: true, min: 0, max: 100 });
+            }
+            return patch;
+        };
+        const stateSummary = (state) => `${this.readStatusLabel(state)}${state?.progress !== null && state?.progress !== undefined ? ` · ${state.progress}%` : ""}`;
+        return [
+            this.agentCapabilitySpec(
+                "zotero_reading",
+                "Paper reading state and progress",
+                "Read and update paper reading status/progress (document attributes are authoritative), refresh from attributes, sync progress computed from Zotero PDF lastPageIndex for one item or the whole library. Locate by itemKey/doi/title/docId or current bound document/Dock selection; batch via items/itemKeys.",
+                { properties, required: ["action"] },
+                (args) => this.runAgentCapability("zotero_reading", actions, {
+                    get_state: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const state = await this.refreshReadingState(item.key);
+                        const binding = this.bindings?.[this.bindingKey(item.key)];
+                        return {
+                            summary: `阅读状态：${stateSummary(state)}`,
+                            data: { itemKey: item.key, title: itemTitle(item), state, statusLabel: this.readStatusLabel(state), bound: !!binding?.parentDocId, parentDocId: cleanText(binding?.parentDocId), updatedAt: Number(state?.updatedAt) || 0 },
+                            next: "可用 set_state 修改阅读状态或进度。"
+                        };
+                    },
+                    set_state: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const patch = readPatch(a);
+                        const saved = await this.setReadingState(item.key, patch);
+                        return {
+                            summary: `已保存阅读状态：${itemTitle(item)} → ${stateSummary(saved.state)}`,
+                            data: { itemKey: item.key, ...saved, statusLabel: this.readStatusLabel(saved.state) },
+                            next: saved.attrsWritten ? "阅读状态已写入论文页文档属性。" : "条目尚未创建论文页；状态已缓存，创建论文页后会补写文档属性。"
+                        };
+                    },
+                    set_state_batch: async (a) => {
+                        const items = await this.resolveAgentItems(a, { max: 100 });
+                        const patch = readPatch(a);
+                        const results = await this.setReadingStateBatch(items.map((item) => item.key), patch);
+                        const rows = results.map((result, index) => ({
+                            itemKey: items[index]?.key || result.key,
+                            title: items[index] ? itemTitle(items[index]) : "",
+                            ...result,
+                            statusLabel: this.readStatusLabel(result.state)
+                        }));
+                        const pending = results.filter((result) => !result.attrsWritten).length;
+                        return {
+                            summary: `已为 ${results.length} 条文献保存阅读状态${pending ? `（${pending} 条待创建论文页后补写）` : ""}`,
+                            data: { results: rows, count: results.length, pending },
+                            next: pending ? "部分条目尚无论文页；创建论文页后会自动补写文档属性。" : "阅读状态已写入各论文页文档属性。"
+                        };
+                    },
+                    refresh_state: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const state = await this.refreshReadingState(item.key);
+                        return {
+                            summary: `已从文档属性刷新阅读状态：${stateSummary(state)}`,
+                            data: { itemKey: item.key, title: itemTitle(item), state, statusLabel: this.readStatusLabel(state) },
+                            next: "文档属性有值时以属性为准；没有论文页时返回插件缓存。"
+                        };
+                    },
+                    sync_progress: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const outcome = await this.syncReadingProgress(item.key, { force: true, item });
+                        if (outcome?.status === "disabled") {
+                            return { summary: "阅读进度自动同步已关闭", data: { itemKey: item.key, ...outcome }, next: "如需启用，可调用 zotero_settings update 将 readingSyncEnabled 设为 true。" };
+                        }
+                        if (outcome?.status === "unavailable") {
+                            throw agentFailure("failed", `无法同步阅读进度：${itemTitle(item)}`, "请确认 Zotero 可用、条目有 PDF 附件且已在 Zotero 中打开并翻页过。");
+                        }
+                        return {
+                            summary: outcome?.status === "updated" ? `已同步阅读进度：${itemTitle(item)} → ${outcome.progress}%` : `阅读进度未变化：${itemTitle(item)}`,
+                            data: { itemKey: item.key, ...(outcome || {}) },
+                            next: "进度来自 Zotero 阅读器的 PDF 页码记录，文档属性已同步写入。"
+                        };
+                    },
+                    sync_library_progress: async () => {
+                        const outcome = await this.syncReadingProgressForLibrary({ force: true });
+                        if (outcome?.status === "disabled") {
+                            return { summary: "阅读进度自动同步已关闭", data: outcome || {}, next: "如需启用，可调用 zotero_settings update 将 readingSyncEnabled 设为 true。" };
+                        }
+                        if (outcome?.status === "unavailable") {
+                            throw agentFailure("failed", "无法同步阅读进度：Zotero 不可用或没有带 PDF 的条目", "请确认 Zotero 已启动并刷新文库后重试。");
+                        }
+                        return {
+                            summary: `文库阅读进度同步：${outcome?.status === "updated" ? `更新 ${Number(outcome.updated) || 0} 篇` : "没有变化"}`,
+                            data: outcome || {},
+                            next: "仅更新能从 Zotero PDF 页码计算进度的条目。"
+                        };
+                    }
+                }, args)
+            )
+        ];
+    }
+
+    agentCitationsCapabilitySpecs() {
+        const actions = ["insert", "list_sites", "set_form", "edit", "set_style", "refresh_document", "refresh_tree", "sync_connected", "locate", "undo", "link_info"];
+        const properties = {
+            action: { type: "string", enum: actions, description: actions.join(" | ") },
+            ...AGENT_LOCATOR_PROPERTIES,
+            items: { type: "array", items: { type: "object" }, description: "Item locators for insert." },
+            itemKeys: { type: "array", items: { type: "string" }, description: "Item keys for insert or citation site targeting." },
+            blockId: { type: "string", description: "Citation block ID for set_form/edit." },
+            form: { type: "string", enum: CITATION_FORMS, description: "Citation form: numeric, author-date, narrative." },
+            style: { type: "string", enum: CITATION_STYLES.map(([value]) => value), description: "Citation style key." },
+            newItemKeys: { type: "array", items: { type: "string" }, description: "Replacement item keys for edit; empty array removes the citation." },
+            href: { type: "string", description: "A zotero:// link for link_info." },
+            locator: { type: "string", description: "Optional citation locator (e.g. p. 12) for insert." }
+        };
+        return [
+            this.agentCapabilitySpec(
+                "zotero_citations",
+                "Document citations and bibliography",
+                "Insert and manage Zotero citations in SiYuan documents: insert into the active document at cursor, list citation sites (blockId/keys/form), set_form, edit citation item keys (empty removes), set_style (default style + refresh current document), refresh_document, refresh_tree (citation tree + Reference doc), sync_connected (refresh tree + Zotero research collection), locate bibliography block, undo last citation operation, link_info. Document-targeting actions use docId or the active editor document; insert requires an open document and cursor.",
+                { properties, required: ["action"] },
+                (args) => this.runAgentCapability("zotero_citations", actions, {
+                    insert: async (a) => {
+                        const items = await this.resolveAgentItems(a, { max: 50 });
+                        const form = this.agentChoice(a.form, "form", CITATION_FORMS, { required: false }) || (CITATION_FORMS.includes(this.settings?.citationForm) ? this.settings.citationForm : DEFAULT_SETTINGS.citationForm);
+                        const style = this.agentChoice(a.style, "style", CITATION_STYLES.map(([value]) => value), { required: false }) || (cleanText(this.settings?.citationStyle) || DEFAULT_SETTINGS.citationStyle);
+                        const locator = this.agentText(a.locator, "locator");
+                        const editorDocId = cleanText(this.getExportEditor?.()?.protyle?.block?.rootID);
+                        if (!editorDocId) throw agentFailure("invalid_args", "请先在思源中打开要插入引用的文档并把光标放在插入位置", "打开目标文档后再调用 zotero_citations insert；不能向未打开的文档插入引用。");
+                        const requestedDoc = this.agentText(a.docId, "docId");
+                        if (requestedDoc && requestedDoc !== editorDocId) throw agentFailure("invalid_args", "docId 与当前打开的文档不一致", "请打开目标文档后再插入引用。");
+                        await this.insertCitations(items, { form, style, locator });
+                        return {
+                            summary: `已插入引用（${items.length} 篇，${form}）`,
+                            data: { docId: editorDocId, itemKeys: items.map((item) => item.key), form, style, locator },
+                            next: "引用已插入当前光标位置并刷新文末文献表；如需改为其他形态可用 set_form。"
+                        };
+                    },
+                    list_sites: async (a) => {
+                        const docId = this.agentDocumentId(a);
+                        const sites = await this.agentCitationSites(docId);
+                        const { numbers } = await this.citationNumbers(docId);
+                        return {
+                            summary: sites.length ? `文档中有 ${sites.length} 处引用` : "文档中没有 Zotero 引用",
+                            data: { docId, sites, numbers: Object.fromEntries(numbers), count: sites.length },
+                            next: sites.length ? "使用 blockId 或 itemKeys 调用 set_form / edit；可用 locate 定位文末文献表。" : "可调用 insert 在当前文档插入引用；或打开带引用的文档。"
+                        };
+                    },
+                    set_form: async (a) => {
+                        const docId = this.agentDocumentId(a);
+                        const form = this.agentChoice(a.form, "form", CITATION_FORMS, { required: true });
+                        const anchor = await this.resolveAgentCitationAnchor(a, docId);
+                        await this.setCitationFormAt(anchor, form);
+                        return {
+                            summary: `已切换引用形态为 ${form}`,
+                            data: { docId, blockId: anchor.blockId, itemKeys: anchor.keys, form },
+                            next: "如文末文献表编号需要重算，可调用 refresh_document。"
+                        };
+                    },
+                    edit: async (a) => {
+                        const docId = this.agentDocumentId(a);
+                        const anchor = await this.resolveAgentCitationAnchor(a, docId);
+                        if (!Array.isArray(a.newItemKeys)) throw agentFailure("invalid_args", "newItemKeys 必填（数组；传空数组表示删除该引用）", "请传入替换后的条目 key 数组；删除引用请传 []。");
+                        const keysInput = this.agentStringList(a.newItemKeys, "newItemKeys", { max: 50 });
+                        const keys = [];
+                        for (const key of keysInput) {
+                            const item = await this.resolveAgentItem({ itemKey: key });
+                            keys.push(item.key);
+                        }
+                        let changed = false;
+                        if (!keys.length) {
+                            changed = await this.patchCitationAt(anchor, () => ({ remove: true }));
+                        } else {
+                            const { numbers } = await this.citationNumbers(docId);
+                            const label = this.citationLabel(keys, anchor.form, numbers) || anchor.text;
+                            changed = await this.patchCitationAt(anchor, () => ({ keys, text: label, form: anchor.form }));
+                        }
+                        if (!changed) throw agentFailure("failed", "未能修改该引用块", "请刷新引用列表后重试。");
+                        await this.refreshDocumentCitations(docId);
+                        return {
+                            summary: keys.length ? `已修改引用条目（${keys.length} 篇）` : "已删除该引用",
+                            data: { docId, blockId: anchor.blockId, previousItemKeys: anchor.keys, itemKeys: keys, changed: true },
+                            next: "文末文献表与编号已刷新；可调用 list_sites 核对。"
+                        };
+                    },
+                    set_style: async (a) => {
+                        const style = this.agentChoice(a.style, "style", CITATION_STYLES.map(([value]) => value), { required: true });
+                        const docId = this.agentDocumentId(a, { required: false });
+                        const updated = await this.updateSettings({ citationStyle: style });
+                        let refreshed = 0;
+                        let refreshError = "";
+                        if (docId) {
+                            try {
+                                refreshed = await this.refreshDocumentCitations(docId);
+                            } catch (error) {
+                                if (error?.name === "AbortError") throw error;
+                                refreshError = errorMessage(error);
+                            }
+                        }
+                        return {
+                            summary: refreshError ? `已切换默认引用样式为 ${style}，但当前文档刷新失败：${refreshError}` : `已切换引用样式为 ${style}${docId ? `，并刷新当前文档 ${refreshed} 条引用` : ""}`,
+                            data: { style, docId, refreshed, refreshError, settings: { citationStyle: updated?.citationStyle || style } },
+                            next: refreshError ? "可稍后调用 refresh_document 重试刷新当前文档引用。" : "后续插入与刷新引用将使用新样式。"
+                        };
+                    },
+                    refresh_document: async (a) => {
+                        const docId = this.agentDocumentId(a);
+                        const count = await this.refreshDocumentCitations(docId);
+                        return {
+                            summary: `已刷新文档引用与文末文献表（${count} 条）`,
+                            data: { docId, count },
+                            next: "引用编号与文献表已按当前样式重建；如仍需调整可编辑单条引用后再刷新。"
+                        };
+                    },
+                    refresh_tree: async (a) => {
+                        const docId = this.agentDocumentId(a);
+                        let keys;
+                        try {
+                            keys = await this.refreshCitationTree(docId);
+                        } catch (error) {
+                            if (error?.name === "AbortError") throw error;
+                            throw agentFailure("failed", `刷新引用树失败：${errorMessage(error)}`, "请确认 docId 是顶层文档，且思源内核可用。");
+                        }
+                        return {
+                            summary: `已刷新引用树并生成 Reference 文档（${keys.length} 条引用）`,
+                            data: { rootDocId: docId, keys, count: keys.length },
+                            next: "Reference 文档位于根文档同级的 Reference 路径下。"
+                        };
+                    },
+                    sync_connected: async (a) => {
+                        const docId = this.agentDocumentId(a);
+                        let collectionKey = "";
+                        try {
+                            collectionKey = await this.syncConnectedCollection(docId);
+                        } catch (error) {
+                            if (error?.name === "AbortError") throw error;
+                            if (Array.isArray(error?.missingItemKeys) && error.missingItemKeys.length) {
+                                throw agentFailure("not_found", errorMessage(error), "请先在 Zotero 中恢复或删除缺失条目对应的引用后重试。", { missingItemKeys: error.missingItemKeys });
+                            }
+                            throw agentFailure("failed", `同步关联文献集合失败：${errorMessage(error)}`, "请确认 Zotero 已启动并具备写入授权后重试。");
+                        }
+                        return {
+                            summary: `已刷新引用树并同步关联文献集合：${collectionKey}`,
+                            data: { rootDocId: docId, collectionKey },
+                            next: "引用到的文献已加入 Zotero 研究集合。"
+                        };
+                    },
+                    locate: async (a) => {
+                        const docId = this.agentDocumentId(a);
+                        const rows = await this.request("/api/query/sql", {
+                            stmt: `SELECT a.block_id FROM attributes a JOIN blocks b ON a.block_id = b.id WHERE a.name = '${ATTR_BIB}' AND b.root_id = '${sqlQuote(docId)}' LIMIT 1`
+                        });
+                        const blockId = cleanText(rows?.[0]?.block_id);
+                        if (!blockId) throw agentFailure("not_found", "本文档还没有文末文献表", "可先调用 zotero_citations refresh_document 生成文献表，或插入引用后再定位。");
+                        let focused = false;
+                        if (typeof document !== "undefined" && typeof document.querySelector === "function") focused = this.focusBlock(blockId);
+                        return {
+                            summary: "已定位到文末文献表",
+                            data: { docId, blockId, focused },
+                            next: "如需查看引用站点，可用 list_sites 获取 blockId 与 keys。"
+                        };
+                    },
+                    undo: async (a) => {
+                        const explicit = this.agentText(a.docId, "docId");
+                        const outcome = await this.undoLastCitation(explicit);
+                        if (outcome?.status === "empty") {
+                            throw agentFailure("not_found", explicit ? `文档 ${explicit} 没有可撤销的引用操作` : "没有可撤销的引用操作", "只有本会话内执行过的引用插入/编辑/刷新操作才能撤销。");
+                        }
+                        return {
+                            summary: `已撤销「${outcome.label}」，回滚 ${outcome.restored} 个块（还可撤销 ${outcome.remaining} 步）`,
+                            data: outcome,
+                            next: "撤销只恢复引用相关块、文献表与文档引用登记属性。"
+                        };
+                    },
+                    link_info: async (a) => {
+                        const href = this.agentText(a.href, "href", { required: true });
+                        if (!/^zotero:\/\//i.test(href)) throw agentFailure("invalid_args", "href 必须是 zotero:// 链接", "请传入引用链接或标注/PDF 链接的 href。");
+                        const type = this.zoteroLinkType(href);
+                        return {
+                            summary: `链接类型：${type}`,
+                            data: {
+                                href,
+                                type,
+                                keys: this.citationLinkKeys(href),
+                                form: this.citationLinkForm(href),
+                                eligible: this.citationCardEligible(href),
+                                bibliography: /[?&]bib=1\b/.test(href)
+                            },
+                            next: "引用站点可用 keys/form 配合 list_sites 定位；书目链接仅用于文末文献表。"
+                        };
+                    }
+                }, args)
+            )
+        ];
+    }
+
+    agentExportCapabilitySpecs() {
+        const actions = ["document", "citations"];
+        const properties = {
+            action: { type: "string", enum: actions, description: actions.join(" | ") },
+            format: { type: "string", enum: ["markdown", "docx", "latex", "gbt", "apa", "ieee", "bibtex", "biblatex", "typst"], description: "Export format." },
+            docId: { type: "string", description: "Target document ID; defaults to the active editor document." }
+        };
+        return [
+            this.agentCapabilitySpec(
+                "zotero_export",
+                "Export documents and citations",
+                "Export a SiYuan document as markdown/docx/latex, or export the document's cited references as gbt/apa/ieee/bibtex/biblatex/typst/latex. Files are downloaded through the browser; results include filename and content/count metadata. docId defaults to the active document.",
+                { properties, required: ["action"] },
+                (args) => this.runAgentCapability("zotero_export", actions, {
+                    document: async (a) => {
+                        const format = this.agentChoice(a.format, "format", ["markdown", "docx", "latex"], { required: true });
+                        const docId = this.agentDocumentId(a);
+                        let result;
+                        try {
+                            result = await this.exportDocument(format, docId);
+                        } catch (error) {
+                            if (error?.name === "AbortError") throw error;
+                            throw agentFailure("failed", `导出文档失败：${errorMessage(error)}`, "请确认 docId 有效、文档可导出，且思源 Pandoc 转换服务可用。");
+                        }
+                        return {
+                            summary: `已导出 ${result?.filename || format}`,
+                            data: result || { docId, format },
+                            next: "文件已通过浏览器下载；docx/latex 依赖思源 Pandoc 转换。"
+                        };
+                    },
+                    citations: async (a) => {
+                        const format = this.agentChoice(a.format, "format", ["gbt", "apa", "ieee", "bibtex", "biblatex", "typst", "latex"], { required: true });
+                        const docId = this.agentDocumentId(a);
+                        let result;
+                        try {
+                            result = await this.exportCurrentCitations(format, docId);
+                        } catch (error) {
+                            if (error?.name === "AbortError") throw error;
+                            const message = errorMessage(error);
+                            if (/no citations/i.test(message)) throw agentFailure("not_found", "该文档没有可导出的引用", "请先插入引用或选择带引用的文档。");
+                            if (/open a document/i.test(message)) throw agentFailure("invalid_args", "未指定 docId 且当前没有打开的文档", "请传入带引用的 docId，或先打开文档。");
+                            throw agentFailure("failed", `导出引用失败：${message}`, "请确认 docId 有效且引用文献仍在文库中。");
+                        }
+                        return {
+                            summary: `已导出 ${result?.count ?? 0} 条引用（${format}）→ ${result?.filename || ""}`,
+                            data: result || { docId, format },
+                            next: "文件已通过浏览器下载；也可直接读取 data.content 获取导出文本。"
+                        };
+                    }
+                }, args)
+            )
+        ];
+    }
+
+    agentImportCapabilitySpecs() {
+        const actions = ["parse_data", "papers", "lookup", "import_identifier", "extract_pdf", "import_pdf"];
+        const properties = {
+            action: { type: "string", enum: actions, description: actions.join(" | ") },
+            source: { type: "string", description: "CSL-JSON or BibTeX source text for parse_data/papers." },
+            papers: { type: "array", items: { type: "object" }, description: "CSL-like paper objects for papers." },
+            identifier: { type: "string", description: "DOI, arXiv, ISBN, PMID/PMCID, or URL for lookup/import_identifier." },
+            path: { type: "string", description: "Local PDF file path for extract_pdf/import_pdf." },
+            title: { type: "string", description: "Optional title override for import_identifier/import_pdf." },
+            duplicateAction: { type: "string", enum: ["skip", "merge", "create"], description: "Duplicate handling: skip (default), merge, or create." }
+        };
+        const duplicateAction = (a) => this.agentChoice(a.duplicateAction, "duplicateAction", ["skip", "merge", "create"], { required: false }) || "skip";
+        const importOutcome = (outcome, parseErrors = []) => {
+            const errors = [...(outcome?.errors || []), ...parseErrors];
+            return {
+                imported: Number(outcome?.imported) || 0,
+                skipped: Number(outcome?.skipped) || 0,
+                merged: Number(outcome?.merged) || 0,
+                errors
+            };
+        };
+        const summaryFor = (result) => `已导入 ${result.imported} 篇，跳过重复 ${result.skipped} 篇${result.merged ? `，合并 ${result.merged} 篇` : ""}${result.errors.length ? `，失败 ${result.errors.length} 条` : ""}`;
+        const lookup = async (identifier) => {
+            try {
+                return await this.lookupIdentifier(identifier);
+            } catch (error) {
+                if (error?.name === "AbortError") throw error;
+                throw agentFailure("failed", `检索标识符失败：${errorMessage(error)}`, "请核对 DOI/arXiv/ISBN/PMID/URL 是否正确，并确认网络可访问对应接口。");
+            }
+        };
+        const extract = async (pdf) => {
+            try {
+                return await this.extractPDFMetadata(pdf.bytes, pdf.filename);
+            } catch (error) {
+                if (error?.name === "AbortError") throw error;
+                throw agentFailure("failed", `解析 PDF 元数据失败：${errorMessage(error)}`, "请确认文件是有效 PDF 且不超过 64 MiB。");
+            }
+        };
+        return [
+            this.agentCapabilitySpec(
+                "zotero_import",
+                "Import papers from CSL-JSON, BibTeX, identifiers, or PDFs",
+                "Parse CSL-JSON/BibTeX source, import CSL-like papers into Zotero with duplicate policy (skip/merge/create), look up DOI/arXiv/ISBN/PMID/PMCID/URL metadata, import by identifier, extract metadata from a local PDF path (max 64 MiB), or extract + import a PDF. These mirror the plugin import dialogs; open the dialogs via zotero_ui open_import_dialog/open_advanced_import_dialog.",
+                { properties, required: ["action"] },
+                (args) => this.runAgentCapability("zotero_import", actions, {
+                    parse_data: async (a) => {
+                        const source = this.agentText(a.source, "source", { required: true });
+                        let parsed;
+                        try {
+                            parsed = this.parseImportData(source);
+                        } catch (error) {
+                            throw agentFailure("invalid_args", `无法解析导入数据：${errorMessage(error)}`, "请提供有效的 CSL-JSON 或 BibTeX 文本。");
+                        }
+                        const papers = Array.isArray(parsed.papers) ? parsed.papers : [];
+                        return {
+                            summary: `解析到 ${papers.length} 篇文献${(parsed.errors || []).length ? `，${parsed.errors.length} 条解析错误` : ""}`,
+                            data: { papers, errors: parsed.errors || [], count: papers.length },
+                            next: "核对 papers 后可调用 papers 传入这些对象，或直接传 source 导入。"
+                        };
+                    },
+                    papers: async (a) => {
+                        const dup = duplicateAction(a);
+                        let papers = [];
+                        let parseErrors = [];
+                        const source = this.agentText(a.source, "source");
+                        if (source) {
+                            let parsed;
+                            try {
+                                parsed = this.parseImportData(source);
+                            } catch (error) {
+                                throw agentFailure("invalid_args", `无法解析导入数据：${errorMessage(error)}`, "请提供有效的 CSL-JSON 或 BibTeX 文本。");
+                            }
+                            papers = Array.isArray(parsed.papers) ? parsed.papers : [];
+                            parseErrors = Array.isArray(parsed.errors) ? parsed.errors : [];
+                        } else if (Array.isArray(a.papers)) {
+                            if (!a.papers.length || a.papers.length > 100) throw agentFailure("invalid_args", "papers 必须包含 1–100 项", "请提供要导入的文献数组。");
+                            papers = a.papers.map((entry, index) => {
+                                if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw agentFailure("invalid_args", `papers[${index}] 必须是对象`, "每项至少包含 title。");
+                                const normalized = this.normalizeCSLItem(entry);
+                                if (!normalized.title) throw agentFailure("invalid_args", `papers[${index}].title 必填`, "请为每篇文献提供标题。");
+                                return normalized;
+                            });
+                        } else {
+                            throw agentFailure("invalid_args", "需要 source（CSL-JSON/BibTeX 文本）或 papers 数组", "请传入 source 字符串或 papers 数组。");
+                        }
+                        if (!papers.length) {
+                            return {
+                                summary: "没有可导入的文献",
+                                data: { imported: 0, skipped: 0, merged: 0, errors: parseErrors, papers: [] },
+                                next: "请检查 source 是否包含文献条目。"
+                            };
+                        }
+                        const outcome = await this.importPapers(papers, { duplicateAction: dup });
+                        const result = importOutcome(outcome, parseErrors);
+                        return {
+                            summary: summaryFor(result),
+                            data: { ...result, duplicateAction: dup, papers: papers.map((paper) => ({ title: paper.title, doi: cleanText(paper.doi || paper.DOI) })) },
+                            next: result.errors.length ? "检查 errors 中失败原因，修正后重试。" : "已写入 Zotero；可调用 refresh_library 更新思源文库索引。"
+                        };
+                    },
+                    lookup: async (a) => {
+                        const identifier = this.agentText(a.identifier, "identifier", { required: true });
+                        const paper = await lookup(identifier);
+                        return {
+                            summary: `已检索到文献：${paper?.title || identifier}`,
+                            data: { identifier, paper },
+                            next: "可调用 import_identifier 直接导入，或修改 title 后导入。"
+                        };
+                    },
+                    import_identifier: async (a) => {
+                        const identifier = this.agentText(a.identifier, "identifier", { required: true });
+                        const dup = duplicateAction(a);
+                        const titleOverride = this.agentText(a.title, "title");
+                        let paper = await lookup(identifier);
+                        if (!paper || typeof paper !== "object") throw agentFailure("failed", "检索未返回可用文献元数据", "请核对标识符后重试。");
+                        if (titleOverride) paper = { ...paper, title: titleOverride };
+                        const outcome = await this.importPapers([paper], { duplicateAction: dup });
+                        const result = importOutcome(outcome);
+                        return {
+                            summary: summaryFor(result),
+                            data: { identifier, duplicateAction: dup, paper: { title: cleanText(paper.title), doi: cleanText(paper.doi || paper.DOI) }, ...result },
+                            next: result.errors.length ? "检查 errors 中失败原因，修正后重试。" : "已写入 Zotero；可调用 refresh_library 更新思源文库索引。"
+                        };
+                    },
+                    extract_pdf: async (a) => {
+                        const pdf = this.agentReadLocalPdf(a);
+                        const paper = await extract(pdf);
+                        return {
+                            summary: `已解析 PDF：${paper?.title || pdf.filename}（来源 ${paper?.provider || "?"}，置信度 ${paper?.confidence ?? "?"}）`,
+                            data: { path: pdf.path, filename: pdf.filename, size: pdf.bytes.byteLength, paper, warnings: paper?.warnings || [] },
+                            next: "核对 title/creators 后调用 import_pdf 导入；可传 title 覆盖识别标题。"
+                        };
+                    },
+                    import_pdf: async (a) => {
+                        const dup = duplicateAction(a);
+                        const titleOverride = this.agentText(a.title, "title");
+                        const pdf = this.agentReadLocalPdf(a);
+                        let paper = await extract(pdf);
+                        if (!paper || typeof paper !== "object") throw agentFailure("failed", "PDF 解析未返回可用元数据", "请确认文件是有效 PDF 后重试。");
+                        if (titleOverride) paper = { ...paper, title: titleOverride };
+                        const outcome = await this.importPapers([paper], { duplicateAction: dup });
+                        const result = importOutcome(outcome);
+                        return {
+                            summary: summaryFor(result),
+                            data: {
+                                path: pdf.path,
+                                filename: pdf.filename,
+                                duplicateAction: dup,
+                                paper: {
+                                    title: cleanText(paper.title),
+                                    creators: Array.isArray(paper.creators) ? paper.creators.length : 0,
+                                    confidence: paper.confidence ?? null,
+                                    provider: cleanText(paper.provider),
+                                    warnings: paper.warnings || []
+                                },
+                                ...result
+                            },
+                            next: result.errors.length ? "检查 errors 后重试；或先用 lookup 补充更准确的元数据。" : "已导入 PDF 元数据；原 PDF 文件不会自动上传到 Zotero。"
+                        };
+                    }
+                }, args)
+            )
+        ];
+    }
+
+    agentLibrariesCapabilitySpecs() {
+        const actions = ["list", "create", "set_default", "open_database", "sync_item", "sync_all", "intake_candidates", "intake"];
+        const properties = {
+            action: { type: "string", enum: actions, description: actions.join(" | ") },
+            ...AGENT_LOCATOR_PROPERTIES,
+            items: { type: "array", items: { type: "object" }, description: "Multiple item locators (unused for most actions)." },
+            itemKeys: { type: "array", items: { type: "string" }, description: "Multiple item keys (unused for most actions)." },
+            name: { type: "string", description: "Paper library name for create/set_default/open_database." },
+            library: { type: "string", description: "Target paper library name for sync_item/intake." },
+            keys: { type: "array", items: { type: "string" }, description: "Item keys for intake." }
+        };
+        const libraries = () => {
+            const list = Array.isArray(this.settings?.paperLibraries) ? this.settings.paperLibraries.map((name) => cleanText(name)).filter(Boolean) : [];
+            return list.length ? list : [...DEFAULT_SETTINGS.paperLibraries];
+        };
+        const defaultLibrary = () => {
+            const list = libraries();
+            const current = cleanText(this.settings?.defaultPaperLibrary);
+            return list.includes(current) ? current : list[0];
+        };
+        return [
+            this.agentCapabilitySpec(
+                "zotero_libraries",
+                "Paper libraries and intake",
+                "Manage paper libraries and new-item intake: list (names/default/paper counts), create library, set_default, open_database (creates/syncs/opens the library database doc), sync_item, sync_all, intake_candidates (refresh library then list new unbound items after baseline), intake (create paper pages + database rows for selected keys and advance baseline). UI entries are in zotero_ui (open_library_manager/open_paper_database/open_intake_dialog).",
+                { properties, required: ["action"] },
+                (args) => this.runAgentCapability("zotero_libraries", actions, {
+                    list: async () => {
+                        const list = libraries();
+                        const def = defaultLibrary();
+                        const counts = new Map(list.map((name) => [name, 0]));
+                        Object.values(this.bindings || {}).forEach((binding) => {
+                            if (!binding?.parentDocId) return;
+                            const name = cleanText(binding.library) || def;
+                            if (counts.has(name)) counts.set(name, counts.get(name) + 1);
+                        });
+                        const rows = list.map((name) => ({ name, isDefault: name === def, paperCount: counts.get(name) || 0 }));
+                        return {
+                            summary: `共 ${rows.length} 个文献库（默认：${def}）`,
+                            data: { libraries: rows, defaultPaperLibrary: def },
+                            next: "可用 name 调用 open_database / set_default，或 create 新建文献库。"
+                        };
+                    },
+                    create: async (a) => {
+                        const name = this.agentText(a.name, "name", { required: true, allowEmpty: false });
+                        if (/[\\/]/.test(name) || name.includes("..")) throw agentFailure("invalid_args", "文献库名称不能包含 / \\ 或 ..", "请使用不含路径分隔符的名称。");
+                        const list = libraries();
+                        const exists = list.includes(name);
+                        if (!exists) await this.updateSettings({ paperLibraries: [...list, name] });
+                        const database = await this.ensurePaperDatabase(name);
+                        return {
+                            summary: exists ? `文献库「${name}」已存在` : `已创建文献库「${name}」`,
+                            data: { name, created: !exists, docId: database?.docId || "", libraries: libraries() },
+                            next: "可用 zotero_libraries open_database 打开该文献数据库。"
+                        };
+                    },
+                    set_default: async (a) => {
+                        const name = this.agentText(a.name, "name", { required: true, allowEmpty: false });
+                        const list = libraries();
+                        if (!list.includes(name)) throw agentFailure("not_found", `文献库「${name}」不存在`, `可用文献库：${list.join(", ")}；可先调用 create 创建。`, { availableLibraries: list });
+                        await this.updateSettings({ defaultPaperLibrary: name });
+                        return {
+                            summary: `已将默认文献库设为「${name}」`,
+                            data: { defaultPaperLibrary: name, libraries: libraries() },
+                            next: "新创建的论文页与移动目标默认使用该文献库。"
+                        };
+                    },
+                    open_database: async (a) => {
+                        const name = this.agentText(a.name, "name") || defaultLibrary();
+                        const list = libraries();
+                        if (!list.includes(name)) throw agentFailure("not_found", `文献库「${name}」不存在`, `可用文献库：${list.join(", ")}；可先调用 create 创建。`, { availableLibraries: list });
+                        const database = await this.openPaperDatabase(name);
+                        return {
+                            summary: `已打开文献数据库：${name}`,
+                            data: { name: database?.name || name, docId: database?.docId || "", avID: database?.avID || "", opened: true },
+                            next: "数据库文档已在思源中打开，并已同步所有已绑定论文行。"
+                        };
+                    },
+                    sync_item: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        const binding = this.bindings?.[this.bindingKey(item.key)];
+                        const list = libraries();
+                        const library = this.agentText(a.library, "library") || cleanText(binding?.library) || defaultLibrary();
+                        if (!list.includes(library)) throw agentFailure("invalid_args", `文献库「${library}」不存在`, `可用文献库：${list.join(", ")}；可先调用 create 创建。`, { availableLibraries: list });
+                        const itemID = await this.syncPaperDatabase(item, library);
+                        return {
+                            summary: `已同步条目到文献库「${library}」`,
+                            data: { itemKey: item.key, library, itemID: itemID || "" },
+                            next: "数据库行与元数据列已更新。"
+                        };
+                    },
+                    sync_all: async () => {
+                        const outcome = await this.syncAllPaperDatabases();
+                        const synced = Number(outcome?.synced) || 0;
+                        const errors = Array.isArray(outcome?.errors) ? outcome.errors : [];
+                        return {
+                            summary: `已同步 ${synced} 条论文数据库行${errors.length ? `，失败 ${errors.length} 条` : ""}`,
+                            data: { synced, errors },
+                            next: errors.length ? "检查 errors 中失败的论文文档或数据库后重试。" : "全部已绑定论文行已同步。"
+                        };
+                    },
+                    intake_candidates: async () => {
+                        await this.refreshLibrary(false);
+                        const now = new Date().toISOString();
+                        let baseline = cleanText(this.settings?.lastIntakeTime);
+                        let candidates = [];
+                        let baselineInitialized = false;
+                        if (!baseline) {
+                            await this.updateSettings({ lastIntakeTime: now });
+                            baseline = now;
+                            baselineInitialized = true;
+                        } else {
+                            candidates = this.intakeCandidates();
+                        }
+                        const rows = candidates.slice(0, 100).map((item) => ({ ...this.agentItemSummary(item), dateAdded: cleanText(item?.data?.dateAdded) }));
+                        return {
+                            summary: baselineInitialized ? "首次使用：已把入库基线设为当前时间，没有待导入的新增文献" : rows.length ? `找到 ${candidates.length} 条待导入新增文献` : "没有待导入的新增文献",
+                            data: { candidates: rows, count: candidates.length, baseline, baselineInitialized, truncated: Math.max(0, candidates.length - rows.length) },
+                            next: baselineInitialized ? "此后在 Zotero 新增的未绑定文献会出现在候选中。" : rows.length ? "选择条目后调用 intake（keys + library）导入。" : "在 Zotero 新增文献并刷新后重试。"
+                        };
+                    },
+                    intake: async (a) => {
+                        const keys = this.agentStringList(a.keys, "keys", { required: true, max: 50 });
+                        const list = libraries();
+                        const library = this.agentText(a.library, "library") || defaultLibrary();
+                        if (!list.includes(library)) throw agentFailure("invalid_args", `文献库「${library}」不存在`, `可用文献库：${list.join(", ")}；可先调用 create 创建。`, { availableLibraries: list });
+                        const items = [];
+                        for (const key of keys) {
+                            const item = await this.resolveAgentItem({ itemKey: key });
+                            const binding = this.bindings?.[this.bindingKey(item.key)];
+                            if (binding?.parentDocId) throw agentFailure("invalid_args", `条目 ${item.key} 已有论文页，无需入库`, "如需重新打开请用 zotero_paper open_home/open_note。", { itemKey: item.key });
+                            items.push(item);
+                        }
+                        const candidatesBefore = this.intakeCandidates();
+                        const outcome = await this.intakePapers(items.map((item) => item.key), library);
+                        const errors = Array.isArray(outcome?.errors) ? outcome.errors : [];
+                        let baseline = cleanText(this.settings?.lastIntakeTime);
+                        if (!errors.length) {
+                            const now = new Date().toISOString();
+                            const selected = new Set(items.map((item) => item.key));
+                            const pending = candidatesBefore
+                                .filter((item) => !selected.has(item.key))
+                                .map((item) => Date.parse(item?.data?.dateAdded || ""))
+                                .filter((value) => Number.isFinite(value));
+                            baseline = pending.length ? new Date(Math.min(...pending) - 1).toISOString() : now;
+                            await this.updateSettings({ lastIntakeTime: baseline });
+                        }
+                        return {
+                            summary: `已入库 ${Number(outcome?.imported) || 0} 篇文献${errors.length ? `，失败 ${errors.length} 条` : ""}`,
+                            data: { library, keys: items.map((item) => item.key), imported: Number(outcome?.imported) || 0, errors, baselineUpdated: !errors.length, baseline },
+                            next: errors.length ? "存在失败条目，入库基线未推进；修复后可重试。" : "已创建论文页并写入文献数据库。"
+                        };
+                    }
+                }, args)
+            )
+        ];
+    }
+
+    agentSettingsCapabilitySpecs() {
+        const actions = ["get", "list_options", "update"];
+        const properties = {
+            action: { type: "string", enum: actions, description: actions.join(" | ") },
+            patch: { type: "object", additionalProperties: true, description: "Settings patch: field key -> new value. Only plugin setting fields are allowed; see zotero_settings list_options." }
+        };
+        const specs = {
+            notebook: { kind: "notebook" },
+            rootName: { kind: "string", allowEmpty: true },
+            attachmentImportDir: { kind: "dir" },
+            authorLimit: { kind: "int", min: 0, max: 99 },
+            autoImport: { kind: "bool" },
+            syncMode: { kind: "enum", values: ["incremental", "full"] },
+            librarySyncInterval: { kind: "int", min: 0, max: 1440 },
+            noteSyncInterval: { kind: "int", min: 0, max: 1440 },
+            workflowQueueEnabled: { kind: "bool" },
+            readingSyncEnabled: { kind: "bool" },
+            readingStartPercent: { kind: "int", min: 1, max: 100 },
+            readingDonePercent: { kind: "int", min: 1, max: 100 },
+            citationStyle: { kind: "enum", values: CITATION_STYLES.map(([value]) => value) },
+            citationForm: { kind: "enum", values: CITATION_FORMS },
+            citationLinkBehavior: { kind: "enum", values: CITATION_LINK_BEHAVIORS },
+            bibliographyHeading: { kind: "string", allowEmpty: true },
+            citeKeyFormat: { kind: "string", allowEmpty: true },
+            defaultPaperTags: { kind: "string", allowEmpty: true },
+            noteTemplate: { kind: "string", allowEmpty: true },
+            homeTemplate: { kind: "string", allowEmpty: true },
+            translationBackend: { kind: "enum", values: ["cli", "server"] },
+            translationServerUrl: { kind: "string", url: true, nonEmpty: true },
+            translationServerEngine: { kind: "string", nonEmpty: true },
+            translationServerService: { kind: "string", nonEmpty: true },
+            translationServerModel: { kind: "string", nonEmpty: true },
+            translationServerReasoningEffort: { kind: "enum", values: ["", "none", "low", "medium", "high", "xhigh", "max"] },
+            translationServerApiUrl: { kind: "string", url: true, nonEmpty: true },
+            translationServerSecretName: { kind: "string", allowEmpty: true, envName: true },
+            pdf2zhPath: { kind: "string", allowEmpty: true },
+            translationSource: { kind: "string", nonEmpty: true },
+            translationTarget: { kind: "string", nonEmpty: true },
+            translationConcurrency: { kind: "int", min: 1, max: 8 },
+            translationDualConcurrency: { kind: "int", min: 1, max: 128 },
+            translationSecretNames: { kind: "stringList", envName: true },
+            relatedMaxCandidates: { kind: "int", min: 1, max: 50 },
+            relatedSimilarityThreshold: { kind: "int", min: 1, max: 20 },
+            relatedWriteBack: { kind: "bool" }
+        };
+        const validatePatch = async (rawPatch) => {
+            const entries = Object.entries(rawPatch);
+            if (!entries.length) throw agentFailure("invalid_args", "patch 至少需要 1 个字段", "请传入要更新的设置字段，例如 {citationStyle:'apa'}。");
+            const unknown = entries.map(([key]) => key).filter((key) => !Object.prototype.hasOwnProperty.call(specs, key));
+            if (unknown.length) throw agentFailure("invalid_args", `不支持更新的设置字段：${unknown.join(", ")}`, "可先调用 zotero_settings list_options 查看允许的设置字段；论文文库请用 zotero_libraries。", { allowedFields: Object.keys(specs) });
+            const patch = {};
+            for (const [key, value] of entries) {
+                const spec = specs[key];
+                if (spec.kind === "bool") {
+                    patch[key] = this.agentBoolean(value, key, { required: true });
+                } else if (spec.kind === "int") {
+                    patch[key] = this.agentNumber(value, key, { required: true, integer: true, min: spec.min, max: spec.max });
+                } else if (spec.kind === "enum") {
+                    patch[key] = this.agentChoice(value, key, spec.values, { required: true });
+                } else if (spec.kind === "stringList") {
+                    const list = this.agentStringList(value, key, { max: 50 });
+                    if (spec.envName && list.some((name) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name))) {
+                        throw agentFailure("invalid_args", `${key} 只能包含合法变量名（字母、数字、下划线，且不以数字开头）`, "请填写思源密钥库中的变量名列表。");
+                    }
+                    patch[key] = [...new Set(list)];
+                } else if (spec.kind === "notebook") {
+                    const text = this.agentText(value, key, { required: true, allowEmpty: true });
+                    if (text) {
+                        let data;
+                        try {
+                            data = await this.request("/api/notebook/lsNotebooks");
+                        } catch (error) {
+                            throw agentFailure("failed", `无法读取思源笔记本列表：${errorMessage(error)}`, "请确认思源内核可用后重试。");
+                        }
+                        const notebooks = (data?.notebooks || []).filter((notebook) => !notebook.closed);
+                        if (!notebooks.some((notebook) => notebook.id === text)) {
+                            throw agentFailure("invalid_args", `笔记本 ${text} 不存在或已关闭`, "请先调用 zotero_settings list_options 获取可用 notebook id。", { availableNotebooks: notebooks.map((notebook) => ({ id: notebook.id, name: notebook.name })) });
+                        }
+                    }
+                    patch[key] = text;
+                } else if (spec.kind === "dir") {
+                    const raw = this.agentText(value, key, { required: true, allowEmpty: true });
+                    if (raw && (/^[A-Za-z]:/.test(raw) || raw.startsWith("//") || /(^|[\\/])\.\.([\\/]|$)/.test(raw) || /[<>:"|?*\u0000-\u001f]/.test(raw))) {
+                        throw agentFailure("invalid_args", "attachmentImportDir 必须是 data 目录下 assets/ 内的相对路径", "示例：assets/zotero");
+                    }
+                    patch[key] = normalizeAttachmentImportDir(raw);
+                } else {
+                    let text = this.agentText(value, key, { required: true, allowEmpty: spec.allowEmpty === true });
+                    if (spec.nonEmpty && !text) throw agentFailure("invalid_args", `${key} 不能为空`, "请传入非空字符串。");
+                    if (spec.envName && text && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(text)) {
+                        throw agentFailure("invalid_args", `${key} 必须是合法的密钥变量名`, "请填写思源密钥库中的变量名，而不是密钥值。");
+                    }
+                    if (spec.url && !/^https?:\/\//i.test(text)) {
+                        throw agentFailure("invalid_args", `${key} 必须是 http/https URL`, "请传入以 http:// 或 https:// 开头的地址。");
+                    }
+                    if (key === "translationServerUrl") text = text.replace(/\/+$/, "");
+                    patch[key] = text;
+                }
+            }
+            return patch;
+        };
+        return [
+            this.agentCapabilitySpec(
+                "zotero_settings",
+                "Plugin settings",
+                "Read and update plugin settings: get current settings, list_options (tabs/fields/options + notebooks), update validated patch fields (notebook, rootName, attachmentImportDir, sync/writing/translation/related settings). Does not accept secret values; only secret variable names are stored. UI entry points are open_settings/open_secrets/open_environment_check/open_onboarding/open_binding_issues in zotero_ui; paper libraries are managed by zotero_libraries.",
+                { properties, required: ["action"] },
+                (args) => this.runAgentCapability("zotero_settings", actions, {
+                    get: async () => ({
+                        summary: `当前设置：notebook=${cleanText(this.settings?.notebook) || "未设置"}，citationStyle=${cleanText(this.settings?.citationStyle) || DEFAULT_SETTINGS.citationStyle}`,
+                        data: { settings: { ...(this.settings || {}) } },
+                        next: "可用 list_options 查看所有可配置字段与选项，用 update 修改。"
+                    }),
+                    list_options: async () => {
+                        const tabs = this.settingsTabs().map((tab) => ({
+                            id: tab.id,
+                            label: tab.label,
+                            fields: (tab.fields || []).map((field) => ({
+                                key: field.key,
+                                label: field.label,
+                                type: field.type,
+                                min: field.min,
+                                max: field.max,
+                                hint: field.hint,
+                                options: Array.isArray(field.options) ? field.options : undefined
+                            }))
+                        }));
+                        let notebooks = [];
+                        let notebooksError = "";
+                        try {
+                            const data = await this.request("/api/notebook/lsNotebooks");
+                            notebooks = (data?.notebooks || []).filter((notebook) => !notebook.closed).map((notebook) => ({ id: notebook.id, name: notebook.name }));
+                        } catch (error) {
+                            notebooksError = errorMessage(error);
+                        }
+                        return {
+                            summary: `共 ${tabs.length} 组设置，${notebooks.length} 个可用笔记本`,
+                            data: { tabs, notebooks, notebooksError, settings: { ...(this.settings || {}) }, libraries: Array.isArray(this.settings?.paperLibraries) ? this.settings.paperLibraries : [...DEFAULT_SETTINGS.paperLibraries], defaultPaperLibrary: cleanText(this.settings?.defaultPaperLibrary) || DEFAULT_SETTINGS.defaultPaperLibrary },
+                            next: "把要修改的字段放入 patch 调用 update；notebook 使用 notebooks 中的 id。"
+                        };
+                    },
+                    update: async (a) => {
+                        const rawPatch = this.agentPlainObject(a.patch, "patch", { required: true });
+                        const patch = await validatePatch(rawPatch);
+                        const previous = {
+                            notebook: this.settings?.notebook,
+                            rootName: this.settings?.rootName,
+                            defaultPaperTags: this.settings?.defaultPaperTags
+                        };
+                        const updated = await this.updateSettings(patch);
+                        let migrated = false;
+                        if (previous.notebook !== updated.notebook || previous.rootName !== updated.rootName) {
+                            if (typeof this.migrateBindings === "function") {
+                                await this.migrateBindings();
+                                migrated = true;
+                            }
+                        }
+                        let defaultTags = null;
+                        if (previous.defaultPaperTags !== updated.defaultPaperTags && typeof this.applyDefaultPaperTagsToAll === "function") {
+                            defaultTags = await this.applyDefaultPaperTagsToAll();
+                        }
+                        try { if (typeof this.syncSettingsControls === "function") this.syncSettingsControls(); } catch {}
+                        try { if (typeof this.startAutoSync === "function") this.startAutoSync(); } catch {}
+                        try {
+                            if (typeof this.stopWorkflowQueue === "function") this.stopWorkflowQueue();
+                            if (typeof this.startWorkflowQueue === "function") this.startWorkflowQueue();
+                        } catch {}
+                        return {
+                            summary: `已更新设置：${Object.keys(patch).join(", ")}`,
+                            data: { updatedFields: Object.keys(patch), settings: { ...updated }, migratedBindings: migrated, defaultTags },
+                            next: migrated ? "论文文档已按新笔记本/根文档迁移；可调用 zotero_paper inspect_binding 核对。" : defaultTags ? "新默认标签已应用到全部论文文档。" : "设置已保存到插件数据目录并立即生效。"
+                        };
+                    }
+                }, args)
+            )
+        ];
+    }
+
+    agentTranslationCapabilitySpecs() {
+        const actions = ["environment", "status", "submit", "cancel", "cancel_all"];
+        const properties = {
+            action: { type: "string", enum: actions, description: actions.join(" | ") },
+            ...AGENT_LOCATOR_PROPERTIES,
+            items: { type: "array", items: { type: "object" }, description: "Multiple item locators for submit/status." },
+            itemKeys: { type: "array", items: { type: "string" }, description: "Multiple item keys for submit/status." },
+            mode: { type: "string", enum: ["mono", "dual"], description: "Translation mode for submit." }
+        };
+        return [
+            this.agentCapabilitySpec(
+                "zotero_translation",
+                "PDF translation environment and queue",
+                "Check translation environment (server/cli backend, health, secret variable availability without exposing values), view translation job status (all jobs or specific items), submit translation tasks without blocking, cancel one job, or cancel all. translate_paper remains the blocking single-item convenience capability. Locate by itemKey/doi/title/docId or current bound document/Dock selection; batch via items/itemKeys.",
+                { properties, required: ["action"] },
+                (args) => this.runAgentCapability("zotero_translation", actions, {
+                    environment: async () => {
+                        const s = this.settings || {};
+                        const backend = this.translationBackend();
+                        const rows = [];
+                        const add = (key, label, ok, detail) => { rows.push({ key, label, ok: !!ok, detail: detail || "" }); };
+                        if (backend === "server") {
+                            const baseUrl = (cleanText(s.translationServerUrl) || DEFAULT_SETTINGS.translationServerUrl).replace(/\/+$/, "");
+                            add("server", "翻译服务地址", true, baseUrl);
+                            let healthOK = false;
+                            let healthDetail = "";
+                            try {
+                                const response = await this.httpRequest(`${baseUrl}/health`, { method: "GET", timeout: 8000 });
+                                const payload = this.parseServerJson(response);
+                                healthOK = response.status === 200 && payload?.status === "ok";
+                                healthDetail = healthOK ? `HTTP 200${Array.isArray(payload.engines) && payload.engines.length ? `，可用引擎 ${payload.engines.join("、")}` : ""}` : `HTTP ${response.status}${payload?.message ? `：${payload.message}` : ""}`;
+                            } catch (error) {
+                                healthDetail = errorMessage(error);
+                            }
+                            add("health", "翻译服务健康检查", healthOK, healthDetail);
+                            const secretName = cleanText(s.translationServerSecretName);
+                            let secretOK = false;
+                            let secretDetail = "";
+                            if (!secretName) {
+                                secretDetail = "未设置翻译服务密钥变量名";
+                            } else if (typeof this.getSecret !== "function") {
+                                secretDetail = "思源密钥接口不可用";
+                            } else {
+                                try {
+                                    const value = await this.getSecret(secretName);
+                                    secretOK = typeof value === "string" && value.trim().length > 0;
+                                    secretDetail = `变量 ${secretName} ${secretOK ? "已配置" : "未找到或为空"}`;
+                                } catch (error) {
+                                    secretDetail = `读取变量 ${secretName} 失败：${errorMessage(error)}`;
+                                }
+                            }
+                            add("secret", "翻译服务密钥变量", secretOK, secretDetail);
+                        } else {
+                            const executable = cleanText(s.pdf2zhPath) || "pdf2zh";
+                            let cliOK = false;
+                            let cliDetail = "";
+                            try {
+                                const runner = typeof this.processRunner === "function" ? this.processRunner : this.defaultProcessRunner?.bind(this);
+                                if (typeof runner !== "function") throw new Error("pdf2zh 运行器不可用");
+                                const result = await runner(executable, ["--help"], { signal: AbortSignal.timeout(15000) });
+                                cliOK = !result || result.code === 0;
+                                cliDetail = cliOK ? "可执行" : `退出码 ${result?.code}`;
+                            } catch (error) {
+                                cliDetail = errorMessage(error);
+                            }
+                            add("pdf2zh", "pdf2zh 可执行文件", cliOK, `${executable} · ${cliDetail}`);
+                            const names = Array.isArray(s.translationSecretNames) ? s.translationSecretNames : String(s.translationSecretNames || "").split(",").map((name) => name.trim()).filter(Boolean);
+                            if (!names.length) {
+                                add("secret", "翻译密钥变量", true, "未配置（仅命令行翻译需要）");
+                            } else {
+                                let secretOK = false;
+                                let secretDetail = "";
+                                try {
+                                    await this.translationEnvironment();
+                                    secretOK = true;
+                                    secretDetail = `变量 ${names.join(", ")} 可读取`;
+                                } catch (error) {
+                                    secretDetail = errorMessage(error);
+                                }
+                                add("secret", "翻译密钥变量", secretOK, secretDetail);
+                            }
+                        }
+                        const failed = rows.filter((row) => ["health", "secret", "pdf2zh"].includes(row.key) && !row.ok);
+                        return {
+                            summary: failed.length ? `翻译环境检查发现 ${failed.length} 项问题` : `翻译环境可用（${backend}）`,
+                            data: {
+                                backend,
+                                source: cleanText(s.translationSource) || DEFAULT_SETTINGS.translationSource,
+                                target: cleanText(s.translationTarget) || DEFAULT_SETTINGS.translationTarget,
+                                rows,
+                                checks: { backend, healthy: failed.length === 0, failed: failed.map((row) => row.key) }
+                            },
+                            next: failed.length ? "按 rows 中未通过项修复：服务模式检查服务是否启动与密钥变量；命令行模式检查 pdf2zh 可执行文件与密钥变量。" : "可调用 zotero_translation submit 或 translate_paper 开始翻译。"
+                        };
+                    },
+                    status: async (a) => {
+                        this.initTranslationState();
+                        const hasLocator = ["itemKey", "doi", "title", "docId", "items", "itemKeys"].some((key) => a[key] !== undefined && a[key] !== null && a[key] !== "");
+                        if (hasLocator) {
+                            const items = await this.resolveAgentItems(a, { max: 100 });
+                            const jobs = items.map((item) => ({ ...this.agentItemSummary(item), job: this.agentTranslationJob(item.key) }));
+                            const active = jobs.filter((entry) => entry.job && ["running", "pending"].includes(entry.job.status)).length;
+                            return {
+                                summary: jobs.length === 1 ? (jobs[0].job ? `翻译任务状态：${jobs[0].job.status}` : "该文献当前没有翻译任务") : `查询 ${jobs.length} 篇文献的翻译任务`,
+                                data: { jobs, count: jobs.length, active },
+                                next: active ? "任务仍在运行或排队，稍后再次查询。" : "如需开始翻译可调用 submit 或 translate_paper。"
+                            };
+                        }
+                        const entries = [...(this.translationJobs || new Map()).entries()].map(([itemKey]) => {
+                            const item = (this.library?.items || []).find((candidate) => candidate?.key === itemKey) || null;
+                            return { itemKey, title: item ? itemTitle(item) : "", job: this.agentTranslationJob(itemKey) };
+                        });
+                        const counts = { running: 0, pending: 0, completed: 0, error: 0, cancelled: 0, total: entries.length };
+                        entries.forEach((entry) => {
+                            const status = entry.job?.status || "";
+                            if (Object.prototype.hasOwnProperty.call(counts, status) && status !== "total") counts[status] += 1;
+                        });
+                        return {
+                            summary: counts.total ? `翻译任务：运行 ${counts.running}，排队 ${counts.pending}，完成 ${counts.completed}，失败 ${counts.error}，取消 ${counts.cancelled}` : "当前没有翻译任务",
+                            data: { jobs: entries, counts },
+                            next: counts.total ? "可用 cancel / cancel_all 取消任务，或等待完成后查看结果。" : "可调用 submit / translate_paper 创建翻译任务。"
+                        };
+                    },
+                    submit: async (a) => {
+                        const items = await this.resolveAgentItems(a, { max: 20 });
+                        const mode = this.agentChoice(a.mode, "mode", ["mono", "dual"], { required: true });
+                        this.initTranslationState();
+                        await this.queueTranslations(items.map((item) => item.key), mode);
+                        const jobs = items.map((item) => ({ ...this.agentItemSummary(item), job: this.agentTranslationJob(item.key) }));
+                        return {
+                            summary: `已提交翻译任务：${items.length} 篇（${mode}）`,
+                            data: { mode, jobs },
+                            next: "任务在后台队列执行；用 zotero_translation status 查看进度，或 cancel 取消。"
+                        };
+                    },
+                    cancel: async (a) => {
+                        const item = await this.resolveAgentItem(a);
+                        this.initTranslationState();
+                        const job = this.translationJobs?.get(item.key);
+                        if (!job) throw agentFailure("not_found", `文献 ${itemTitle(item)} 当前没有翻译任务`, "可先用 zotero_translation status 查看全部任务。");
+                        if (!["running", "pending"].includes(job.status)) {
+                            return {
+                                summary: `翻译任务当前不需要取消（状态：${job.status}）`,
+                                data: { itemKey: item.key, cancelled: false, job: this.agentTranslationJob(item.key) },
+                                next: "已结束的任务无法取消。"
+                            };
+                        }
+                        this.cancelTranslation(item.key);
+                        return {
+                            summary: `已取消翻译任务：${itemTitle(item)}`,
+                            data: { itemKey: item.key, cancelled: true, job: this.agentTranslationJob(item.key) },
+                            next: "如需重新翻译，可再次调用 submit 或 translate_paper。"
+                        };
+                    },
+                    cancel_all: async () => {
+                        this.initTranslationState();
+                        const active = [...(this.translationJobs?.values?.() || [])].filter((job) => ["running", "pending"].includes(job?.status)).length;
+                        this.cancelTranslations();
+                        const jobs = [...(this.translationJobs || new Map()).keys()].map((itemKey) => ({ itemKey, job: this.agentTranslationJob(itemKey) }));
+                        return {
+                            summary: active ? `已取消 ${active} 个翻译任务` : "没有正在运行或排队的翻译任务",
+                            data: { cancelled: active, jobs },
+                            next: "之后提交新任务会重新启用翻译队列。"
+                        };
+                    }
+                }, args)
+            )
+        ];
+    }
+
+    agentWorkflowCapabilitySpecs() {
+        const actions = ["status", "list_jobs"];
+        const properties = {
+            action: { type: "string", enum: actions, description: actions.join(" | ") },
+            directory: { type: "string", enum: ["pending", "processing", "completed", "failed"], description: "Job directory for list_jobs." }
+        };
+        return [
+            this.agentCapabilitySpec(
+                "zotero_workflow",
+                "Research import queue status",
+                "Inspect the plugin-private research import queue (jobs/pending, processing, completed, failed) read-only. External tools submit job files; the plugin processes them automatically every 2 seconds when workflowQueueEnabled is on. The agent should normally use direct capabilities (ensure_papers, write_documents, zotero_import) instead of submitting job files.",
+                { properties, required: ["action"] },
+                (args) => this.runAgentCapability("zotero_workflow", actions, {
+                    status: async () => {
+                        const directories = {};
+                        for (const directory of ["pending", "processing", "completed", "failed"]) {
+                            try {
+                                const rows = await this.listWorkflowJobs(directory);
+                                const jobs = [];
+                                for (const row of rows.slice(-10)) {
+                                    let meta = { name: row.name, updated: row.updated };
+                                    try {
+                                        const job = await this.readWorkflowJob(directory, row.name);
+                                        meta = {
+                                            ...meta,
+                                            id: cleanText(job?.id),
+                                            type: cleanText(job?.type),
+                                            status: cleanText(job?.status),
+                                            error: cleanText(job?.error),
+                                            completedAt: cleanText(job?.completedAt)
+                                        };
+                                    } catch {}
+                                    jobs.push(meta);
+                                }
+                                directories[directory] = { count: rows.length, jobs };
+                            } catch (error) {
+                                directories[directory] = { count: 0, jobs: [], error: errorMessage(error) };
+                            }
+                        }
+                        return {
+                            summary: `研究导入队列：待处理 ${directories.pending.count}，处理中 ${directories.processing.count}，已完成 ${directories.completed.count}，失败 ${directories.failed.count}`,
+                            data: { queueEnabled: this.settings?.workflowQueueEnabled !== false, directories },
+                            next: "队列由外部写入插件私有 jobs 目录，启用时插件每 2 秒自动处理；智能体可直接使用 ensure_papers / write_documents 等能力完成同类导入。"
+                        };
+                    },
+                    list_jobs: async (a) => {
+                        const directory = this.agentChoice(a.directory, "directory", ["pending", "processing", "completed", "failed"], { required: false }) || "pending";
+                        let rows;
+                        try {
+                            rows = await this.listWorkflowJobs(directory);
+                        } catch (error) {
+                            throw agentFailure("failed", `读取任务目录 ${directory} 失败：${errorMessage(error)}`, "请确认思源内核可用；任务目录可能尚未创建。");
+                        }
+                        return {
+                            summary: `${directory} 目录有 ${rows.length} 个任务`,
+                            data: { directory, jobs: rows, count: rows.length },
+                            next: "可用 status 查看各目录计数与最近任务摘要。"
+                        };
+                    }
+                }, args)
+            )
+        ];
+    }
+
+
+    agentCoreCapabilitySpecs() {
+        return [
+            this.agentCapabilitySpec(
+                "ensure_papers",
+                "Ensure Zotero papers",
+                "Ensure Zotero items and linked SiYuan paper documents exist. Args: {papers:[{title,doi,arxiv_id,url,creators,tags}]}",
+                {
+                    properties: {
+                        papers: {
+                            type: "array",
+                            maxItems: 50,
+                            description: "Papers to ensure; each paper needs a title.",
+                            items: {
+                                type: "object",
+                                properties: {
+                                    title: { type: "string" },
+                                    doi: { type: "string" },
+                                    arxiv_id: { type: "string" },
+                                    url: { type: "string" },
+                                    creators: { type: "array", items: { type: "object" } },
+                                    tags: { type: "array", items: { type: "string" } }
+                                },
+                                required: ["title"]
+                            }
+                        },
+                        forceCreate: { type: "boolean", description: "Create new items even when a matching item exists." }
+                    },
+                    required: ["papers"]
+                },
+                async (args) => {
+                    if (!Array.isArray(args?.papers) || args.papers.length > 50) {
+                        throw agentFailure("invalid_args", "papers must be an array of at most 50 items", "请传入 1–50 篇论文，每篇至少包含 title。");
+                    }
+                    args.papers.forEach((paper, index) => {
+                        if (!paper || typeof paper !== "object" || Array.isArray(paper)) throw agentFailure("invalid_args", `papers[${index}] 必须是对象`);
+                        const title = this.agentText(paper.title, `papers[${index}].title`, { required: true });
+                        if (!title) throw agentFailure("invalid_args", `papers[${index}].title 必填`);
+                    });
+                    const forceCreate = this.agentBoolean(args.forceCreate, "forceCreate") === true;
+                    const results = await this.ensurePapers(args.papers, { forceCreate });
+                    return {
+                        summary: `已处理 ${results.length} 篇论文（新增/已存在见 itemStatus）`,
+                        data: { papers: results },
+                        next: "检查 papers 中每项的 itemStatus 与 docId；error 项可修正参数后重试。"
+                    };
+                }
+            ),
+            this.agentCapabilitySpec(
+                "write_documents",
+                "Write research documents",
+                "Write Markdown research documents with conflict protection. Args: {documents:[{docId,path,content,expectedHash,onConflict}]}. Documents using onConflict='overwrite' require the user to confirm in the plugin's strong confirmation dialog before anything is written.",
+                {
+                    properties: {
+                        documents: {
+                            type: "array",
+                            maxItems: 50,
+                            description: "Documents to write. onConflict='report' never overwrites without a matching expectedHash; onConflict='overwrite' is destructive and requires manual confirmation.",
+                            items: {
+                                type: "object",
+                                properties: {
+                                    docId: { type: "string" },
+                                    path: { type: "string" },
+                                    content: { type: "string" },
+                                    expectedHash: { type: ["string", "null"] },
+                                    onConflict: { type: "string", enum: ["report", "overwrite"] },
+                                    attrs: { type: "object", description: "Optional custom-research-* attributes." }
+                                },
+                                required: ["content"]
+                            }
+                        }
+                    },
+                    required: ["documents"]
+                },
+                async (args) => {
+                    if (!Array.isArray(args?.documents) || !args.documents.length || args.documents.length > 50) {
+                        throw agentFailure("invalid_args", "documents must be an array of 1–50 items", "请传入 1–50 个文档操作，每项包含 path/docId 与 content。");
+                    }
+                    const documents = [];
+                    for (let index = 0; index < args.documents.length; index += 1) {
+                        const raw = args.documents[index];
+                        if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw agentFailure("invalid_args", `documents[${index}] 必须是对象`);
+                        const docId = this.agentText(raw.docId, `documents[${index}].docId`);
+                        const pathValue = this.agentText(raw.path, `documents[${index}].path`);
+                        if (!docId && !pathValue) throw agentFailure("invalid_args", `documents[${index}] 需要 docId 或 path`);
+                        if (typeof raw.content !== "string") throw agentFailure("invalid_args", "Invalid document path or conflict policy / 文档路径或冲突策略无效");
+                        if (raw.onConflict !== undefined && !["report", "overwrite"].includes(raw.onConflict)) {
+                            throw agentFailure("invalid_args", "Invalid document path or conflict policy / 文档路径或冲突策略无效");
+                        }
+                        if (raw.expectedHash !== undefined && raw.expectedHash !== null && typeof raw.expectedHash !== "string") {
+                            throw agentFailure("invalid_args", `documents[${index}].expectedHash 必须是字符串或 null`);
+                        }
+                        if (raw.attrs !== undefined && raw.attrs !== null) {
+                            if (typeof raw.attrs !== "object" || Array.isArray(raw.attrs)) throw agentFailure("invalid_args", `documents[${index}].attrs 必须是对象`);
+                            Object.keys(raw.attrs).forEach((name) => {
+                                if (!name.startsWith("custom-research-")) throw agentFailure("invalid_args", "Unsupported document attribute.");
+                            });
+                        }
+                        if (pathValue) {
+                            try {
+                                this.researchDocumentPath(pathValue);
+                            } catch (error) {
+                                throw agentFailure("invalid_args", errorMessage(error), "path 必须是以 / 开头且不含 .. 或反斜杠的思源文档路径。");
+                            }
+                        }
+                        const operation = { content: raw.content };
+                        if (docId) operation.docId = docId;
+                        if (pathValue) operation.path = pathValue;
+                        if (raw.expectedHash !== undefined) operation.expectedHash = raw.expectedHash;
+                        if (raw.onConflict !== undefined) operation.onConflict = raw.onConflict;
+                        if (raw.attrs) operation.attrs = raw.attrs;
+                        operation.markdown = raw.content;
+                        documents.push(operation);
+                    }
+                    const overwrite = documents.filter((operation) => operation.onConflict === "overwrite");
+                    if (overwrite.length) {
+                        const dialog = this.openStrongConfirmDialog({
+                            title: "确认覆盖写入",
+                            warningTitle: "覆盖写入会替换已有文档内容",
+                            warningDetail: `${overwrite.length} 个文档使用 onConflict=overwrite，可能覆盖用户在思源中的修改，且不会自动备份。`,
+                            warningNote: "确认前不会写入任何文档；取消则全部不执行。",
+                            targets: overwrite.map((operation) => ({ title: operation.path || operation.docId, key: operation.onConflict || "" })),
+                            checkLabel: "我已确认要覆盖写入上述文档，并了解原有内容可能被替换。",
+                            phrase: "覆盖写入",
+                            phraseLabel: "请输入「覆盖写入」以确认",
+                            confirmLabel: "确认覆盖写入",
+                            runningLabel: "正在写入…",
+                            successMessage: (result) => {
+                                const list = Array.isArray(result) ? result : [];
+                                const failed = list.filter((entry) => entry?.status === "error").length;
+                                return failed ? `覆盖写入完成，但有 ${failed} 个文档失败` : `已覆盖写入 ${list.length} 个文档`;
+                            },
+                            onConfirm: () => this.writeDocuments(documents)
+                        });
+                        if (!dialog) throw agentFailure("failed", "无法打开覆盖写入确认对话框", "请确认插件界面可用后重试。");
+                        return {
+                            status: "awaiting_confirmation",
+                            summary: `已打开覆盖写入确认对话框（${overwrite.length} 个文档）。确认前不会写入。`,
+                            data: { targets: overwrite.map((operation) => operation.path || operation.docId), phrase: "覆盖写入", requiresConfirmation: true },
+                            next: "请在思源界面中勾选确认项并逐字输入「覆盖写入」后点击确认；未确认前不会写入任何文档。"
+                        };
+                    }
+                    const results = await this.writeDocuments(documents);
+                    const failed = results.filter((entry) => entry?.status === "error").length;
+                    return {
+                        summary: failed ? `写入完成，${failed} 个文档失败` : `已写入 ${results.length} 个文档`,
+                        data: { documents: results },
+                        next: failed ? "检查 documents 中 error 项，修正参数或冲突后重试。" : "如需回读内容，可调用 zotero_export document 或查看返回的 contentHash。"
+                    };
+                }
+            ),
+            this.agentCapabilitySpec(
+                "refresh_library",
+                "Refresh Zotero library",
+                "Refresh the Zotero library cache from the local Zotero API and return the item count. Args: {notify?:boolean}",
+                {
+                    properties: {
+                        notify: { type: "boolean", description: "Show the host notification when true; defaults to false." }
+                    }
+                },
+                async (args) => {
+                    const notify = this.agentBoolean(args?.notify, "notify") === true;
+                    await this.refreshLibrary(notify);
+                    const items = Array.isArray(this.library?.items) ? this.library.items.length : 0;
+                    const collections = Array.isArray(this.library?.collections) ? this.library.collections.length : 0;
+                    return {
+                        summary: `${items} items`,
+                        data: { items, collections, serverID: cleanText(this.library?.serverID), importedAt: Number(this.library?.importedAt) || 0 },
+                        next: "文库索引已更新；可用 zotero_library list_items 查询条目。"
+                    };
+                }
+            ),
+            this.agentCapabilitySpec(
+                "translate_paper",
+                "Translate paper PDF",
+                "Translate one paper PDF into a separate translation attachment using the configured pdf2zh backend (CLI or local PDF2zh Server). Locate the paper by itemKey, doi, title, docId, or current bound document/Dock selection. Args: {itemKey?|doi?|title?|docId?, mode:'mono'|'dual'}",
+                {
+                    properties: {
+                        ...AGENT_LOCATOR_PROPERTIES,
+                        mode: { type: "string", enum: ["mono", "dual"], description: "Translation output mode: mono or dual." }
+                    },
+                    required: ["mode"]
+                },
+                async (args) => {
+                    const mode = this.agentChoice(args?.mode, "mode", ["mono", "dual"], { required: true });
+                    const item = await this.resolveAgentItem(args || {});
+                    this.initTranslationState();
+                    await this.queueTranslations([item.key], mode);
+                    await this.waitForTranslationIdle();
+                    const job = this.translationJobs.get(item.key);
+                    if (!job) throw agentFailure("failed", `未能创建文献 ${item.key} 的翻译任务`, "请检查翻译设置与队列状态后重试。");
+                    if (job.status === "error") throw agentFailure("failed", job.error || "pdf2zh 翻译失败", "可用 zotero_translation health 检查翻译环境后重试。");
+                    if (job.status === "cancelled") throw agentFailure("failed", `翻译 ${item.key} 已取消`, "如需继续，请重新调用 translate_paper。");
+                    if (job.status !== "completed") throw agentFailure("failed", `翻译 ${item.key} 未完成：${job.status}`, "请稍后用 zotero_translation status 查看任务状态。");
+                    return {
+                        summary: `翻译 ${item.key}: ${job.status}`,
+                        data: { itemKey: item.key, mode, status: job.status },
+                        next: "译稿已作为独立附件处理；如需打开或导入思源，可继续调用 zotero_item open_pdf 或 zotero_attachments import。"
+                    };
+                }
+            )
+        ];
+    }
+
     registerAgentCapability(action) {
         const name = cleanText(action?.name);
         const description = cleanText(action?.description);
@@ -1809,6 +4765,8 @@ class ZoteroNotesPlugin extends Plugin {
                     description,
                     inputSchema: action.inputSchema,
                     outputSchema: action.outputSchema,
+                    effects: action.effects,
+                    actionEffects: action.actionEffects,
                     handler: action.handler
                 }) || "";
             }
@@ -1822,127 +4780,34 @@ class ZoteroNotesPlugin extends Plugin {
     }
 
     registerAgentActions() {
-        this.agentCapabilityIds = [
-            this.registerAgentCapability({
-            name: "ensure_papers",
-            title: "Ensure Zotero papers",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    papers: {
-                        type: "array",
-                        maxItems: 50,
-                        items: {
-                            type: "object",
-                            properties: {
-                                title: { type: "string" },
-                                doi: { type: "string" },
-                                arxiv_id: { type: "string" },
-                                url: { type: "string" },
-                                creators: { type: "array", items: { type: "object" } },
-                                tags: { type: "array", items: { type: "string" } }
-                            },
-                            required: ["title"]
-                        }
-                    }
-                },
-                required: ["papers"]
-            },
-            description: "Ensure Zotero items and linked SiYuan paper documents exist. Args: {papers:[{title,doi,arxiv_id,creators,tags,url}]}",
-            handler: async (args) => {
-                if (!Array.isArray(args?.papers) || args.papers.length > 50) return { error: "papers must be an array of at most 50 items" };
-                try {
-                    const results = await this.ensurePapers(args.papers);
-                    return { result: JSON.stringify(results) };
-                } catch (error) {
-                    return { error: errorMessage(error) };
-                }
+        const builders = [
+            "agentCoreCapabilitySpecs",
+            "agentLibraryCapabilitySpecs",
+            "agentUiCapabilitySpecs",
+            "agentPaperCapabilitySpecs",
+            "agentItemCapabilitySpecs",
+            "agentAttachmentsCapabilitySpecs",
+            "agentRelatedCapabilitySpecs",
+            "agentReadingCapabilitySpecs",
+            "agentCitationsCapabilitySpecs",
+            "agentExportCapabilitySpecs",
+            "agentImportCapabilitySpecs",
+            "agentLibrariesCapabilitySpecs",
+            "agentSettingsCapabilitySpecs",
+            "agentTranslationCapabilitySpecs",
+            "agentWorkflowCapabilitySpecs"
+        ];
+        const specs = [];
+        for (const builder of builders) {
+            if (typeof this[builder] !== "function") continue;
+            try {
+                const list = this[builder]();
+                if (Array.isArray(list)) specs.push(...list);
+            } catch (error) {
+                console.warn(`Zotero agent capability builder ${builder} failed`, errorMessage(error));
             }
-            }),
-            this.registerAgentCapability({
-            name: "write_documents",
-            title: "Write research documents",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    documents: {
-                        type: "array",
-                        maxItems: 50,
-                        items: {
-                            type: "object",
-                            properties: {
-                                docId: { type: "string" },
-                                path: { type: "string" },
-                                content: { type: "string" },
-                                expectedHash: { type: ["string", "null"] },
-                                onConflict: { type: "string", enum: ["report", "overwrite"] }
-                            },
-                            required: ["content"]
-                        }
-                    }
-                },
-                required: ["documents"]
-            },
-            description: "Write Markdown documents with conflict protection. Args: {documents:[{path,content,expectedHash,onConflict}]}",
-            handler: async (args) => {
-                if (!Array.isArray(args?.documents) || args.documents.length > 50) return { error: "documents must be an array of at most 50 items" };
-                for (const document of args.documents) {
-                    if (typeof document?.path !== "string" || typeof document?.content !== "string" || (document.onConflict && !["report", "overwrite"].includes(document.onConflict))) {
-                        return { error: "Invalid document path or conflict policy / 文档路径或冲突策略无效" };
-                    }
-                }
-                try {
-                    return { result: JSON.stringify(await this.writeDocuments(args.documents)) };
-                } catch (error) {
-                    return { error: errorMessage(error) };
-                }
-            }
-            }),
-            this.registerAgentCapability({
-            name: "refresh_library",
-            title: "Refresh Zotero library",
-            inputSchema: { type: "object", properties: {} },
-            description: "Refresh the Zotero library cache and return the item count",
-            handler: async () => {
-                try {
-                    await this.refreshLibrary(false);
-                    return { result: `${this.library.items.length} items` };
-                } catch (error) {
-                    return { error: errorMessage(error) };
-                }
-            }
-            }),
-            this.registerAgentCapability({
-            name: "translate_paper",
-            title: "Translate paper PDF",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    itemKey: { type: "string" },
-                    mode: { type: "string", enum: ["mono", "dual"] }
-                },
-                required: ["itemKey", "mode"]
-            },
-            description: "Translate a paper PDF using the configured pdf2zh backend (CLI executable or local Zotero PDF2zh Server). Args: {itemKey,mode:'mono'|'dual'}",
-            handler: async (args) => {
-                if (typeof args?.itemKey !== "string" || !["mono", "dual"].includes(args.mode)) return { error: "itemKey and mode are required" };
-                if (!this.library.items.some((item) => item.key === args.itemKey)) return { error: `文献 ${args.itemKey} 不存在于当前文库` };
-                try {
-                    this.initTranslationState();
-                    await this.queueTranslations([args.itemKey], args.mode);
-                    await this.waitForTranslationIdle();
-                    const job = this.translationJobs.get(args.itemKey);
-                    if (!job) return { error: `未能创建文献 ${args.itemKey} 的翻译任务` };
-                    if (job.status === "error") return { error: job.error || "pdf2zh 翻译失败" };
-                    if (job.status === "cancelled") return { error: `翻译 ${args.itemKey} 已取消` };
-                    if (job.status !== "completed") return { error: `翻译 ${args.itemKey} 未完成：${job.status}` };
-                    return { result: `翻译 ${args.itemKey}: ${job.status}` };
-                } catch (error) {
-                    return { error: errorMessage(error) };
-                }
-            }
-            })
-        ].filter(Boolean);
+        }
+        this.agentCapabilityIds = specs.map((spec) => this.registerAgentCapability(spec)).filter(Boolean);
         if (!this.agentCapabilityIds.length) {
             console.info("Zotero 笔记：当前思源版本未提供智能体能力注册接口，已跳过 Agent Action。");
         }
@@ -2119,11 +4984,11 @@ class ZoteroNotesPlugin extends Plugin {
     }
 
     async autoSyncNotes() {
-        if (!this.library.serverID || this.refreshing) return;
+        if (!this.library.serverID || this.refreshing) return { status: "skipped", reason: "not-ready", uploaded: 0, failed: 0 };
         try {
             await this.zoteroPage(`${USER_PREFIX}/items?limit=1`);
         } catch {
-            return;
+            return { status: "skipped", reason: "zotero-unreachable", uploaded: 0, failed: 0 };
         }
         const entries = Object.values(this.bindings).filter((binding) =>
             binding?.noteDocId
@@ -2156,6 +5021,7 @@ class ZoteroNotesPlugin extends Plugin {
         if (uploaded || failed) {
             showMessage(`${this.t("autoSyncDone")} · ${uploaded} ✓${failed ? ` · ${failed} ✗` : ""}`, 6000);
         }
+        return { status: uploaded || failed ? "completed" : "unchanged", uploaded, failed };
     }
 
     async migrateBindings() {
@@ -4905,22 +7771,26 @@ class ZoteroNotesPlugin extends Plugin {
 
     async syncAllPaperDatabases() {
         const errors = [];
+        let synced = 0;
         for (const item of this.library.items) {
             const binding = this.bindings[this.bindingKey(item.key)];
             if (!binding?.parentDocId) continue;
             try {
                 await this.syncPaperDatabase(item, binding.library || this.settings.defaultPaperLibrary);
+                synced++;
             } catch (error) {
                 errors.push(`${itemTitle(item)}：${errorMessage(error)}`);
             }
         }
         if (errors.length) this.notify(`部分数据库同步失败：${errors.slice(0, 3).join("；")}`, FAILURE_MESSAGE_MS);
+        return { synced, errors };
     }
 
     async openPaperDatabase(name = "") {
         const database = await this.withExclusiveLock(`${PLUGIN_NAME}:database`, () => this.ensurePaperDatabase(name));
         await this.syncAllPaperDatabases();
         await openTab({ app: this.app, doc: { id: database.docId } });
+        return database;
     }
 
     intakeCandidates() {
@@ -7378,10 +10248,11 @@ class ZoteroNotesPlugin extends Plugin {
         this.citationUndo.set(docId, stack);
     }
 
-    async undoLastCitation() {
+    async undoLastCitation(preferredDocId = "") {
         const stacks = this.citationUndo || new Map();
-        let docId = getActiveEditor()?.protyle?.block?.rootID || "";
-        if (!stacks.get(docId)?.length) {
+        const explicitDocId = cleanText(preferredDocId);
+        let docId = explicitDocId || getActiveEditor()?.protyle?.block?.rootID || "";
+        if (!explicitDocId && !stacks.get(docId)?.length) {
             let best = "";
             let bestTs = 0;
             for (const [id, stack] of stacks) {
@@ -7396,7 +10267,7 @@ class ZoteroNotesPlugin extends Plugin {
         const stack = stacks.get(docId) || [];
         if (!stack.length) {
             showMessage("这篇文档没有可撤销的引用操作。", 4000);
-            return;
+            return { status: "empty", docId };
         }
         const entry = stack.pop();
         let restored = 0;
@@ -7424,6 +10295,7 @@ class ZoteroNotesPlugin extends Plugin {
             }
         }
         showMessage(`已撤销「${entry.label}」，回滚 ${restored} 个块（还可撤销 ${stack.length} 步）`, 4000);
+        return { status: "undone", docId, label: entry.label, restored, remaining: stack.length };
     }
 
     citationContextAnchor(event) {
@@ -8189,6 +11061,7 @@ class ZoteroNotesPlugin extends Plugin {
             await this.request("/api/attr/setBlockAttrs", { id: blockId, attrs: { [ATTR_ANNOTATIONS]: "true" } });
             showMessage(`已导入 ${annotations.length} 条标注`);
             await this.recordActivity("annotations-imported");
+            return { status: "imported", count: annotations.length, noteDocId: binding.noteDocId, blockId };
         });
     }
 
@@ -8491,15 +11364,16 @@ class ZoteroNotesPlugin extends Plugin {
         await this.downloadBlob(filename, new Blob([content], { type: mime }));
     }
 
-    async exportDocument(format) {
+    async exportDocument(format, docIdArg = "") {
         const editor = this.getExportEditor();
-        const docId = editor?.protyle?.block?.rootID;
+        const docId = cleanText(docIdArg) || editor?.protyle?.block?.rootID;
         if (!docId) throw new Error("Please open a document before exporting.");
         const exported = await this.request("/api/export/exportMdContent", { id: docId });
         const title = safeDocumentTitle(exported.hPath.split("/").at(-1) || "Document", docId);
         if (format === "markdown") {
-            await this.downloadText(`${title}.md`, exported.content, "text/markdown;charset=utf-8");
-            return;
+            const filename = `${title}.md`;
+            await this.downloadText(filename, exported.content, "text/markdown;charset=utf-8");
+            return { status: "exported", docId, format: "markdown", title, filename, contentLength: String(exported.content || "").length };
         }
         const extension = format === "docx" ? "docx" : "tex";
         const directory = `zotero-notes-${Date.now()}`;
@@ -8520,12 +11394,14 @@ class ZoteroNotesPlugin extends Plugin {
             signal: this.abortController.signal
         });
         if (!response.ok) throw new Error(`Export download failed: ${response.status}`);
-        await this.downloadBlob(`${title}.${extension}`, await response.blob());
+        const filename = `${title}.${extension}`;
+        await this.downloadBlob(filename, await response.blob());
+        return { status: "exported", docId, format, title, filename };
     }
 
-    async exportCurrentCitations(format) {
+    async exportCurrentCitations(format, docIdArg = "") {
         const editor = this.getExportEditor();
-        const docId = editor?.protyle?.block?.rootID;
+        const docId = cleanText(docIdArg) || editor?.protyle?.block?.rootID;
         if (!docId) throw new Error("Please open a document before exporting citations.");
         const attrs = await this.request("/api/attr/getBlockAttrs", { id: docId });
         const registry = this.citationRegistryFromAttrs(attrs);
@@ -8533,7 +11409,9 @@ class ZoteroNotesPlugin extends Plugin {
         const items = registry.map((entry) => this.library.items.find((item) => item.key === entry.key)).filter(Boolean);
         const content = await this.exportCitations(items, format);
         const extensions = { biblatex: "bib", bibtex: "bib", typst: "typ", latex: "tex", gbt: "txt", apa: "txt", ieee: "txt" };
-        await this.downloadText(`citations.${extensions[format] || "txt"}`, content);
+        const filename = `citations.${extensions[format] || "txt"}`;
+        await this.downloadText(filename, content);
+        return { status: "exported", docId, format, title: filename, filename, count: items.length, content };
     }
 
     openExportDialog() {
