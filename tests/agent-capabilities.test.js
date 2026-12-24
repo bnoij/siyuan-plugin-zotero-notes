@@ -67,6 +67,51 @@ function installDialogDom() {
     };
 }
 
+function makeClickableButton() {
+    const handlers = {};
+    return {
+        textContent: "",
+        disabled: false,
+        handlers,
+        addEventListener(type, handler) { (handlers[type] ||= []).push(handler); },
+        async click() { for (const handler of handlers.click || []) await handler(); }
+    };
+}
+
+function installSyncDialogDom() {
+    const dialogs = [];
+    const factory = () => {
+        const buttons = [makeClickableButton(), makeClickableButton()];
+        const nodes = new Map();
+        const get = (selector) => {
+            if (!nodes.has(selector)) nodes.set(selector, makeNode());
+            return nodes.get(selector);
+        };
+        const element = makeNode();
+        element.querySelector = get;
+        element.querySelectorAll = (selector) => selector === "button" ? buttons : [];
+        dialogs.push({ element, buttons, nodes });
+        return element;
+    };
+    const previousDocument = globalThis.document;
+    globalThis.document = {
+        createElement: () => makeNode(),
+        createElementNS: () => makeNode(),
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        body: { append() {} }
+    };
+    setDialogFactory(factory);
+    return {
+        dialogs,
+        get latest() { return dialogs.at(-1); },
+        restore() {
+            setDialogFactory(null);
+            globalThis.document = previousDocument;
+        }
+    };
+}
+
 function setup(overrides = {}) {
     const clean = { ...overrides };
     delete clean.settings;
@@ -122,12 +167,64 @@ test("all 18 capabilities register with schemas and handlers", () => {
         assert.ok(action.title && action.description);
         assert.equal(action.inputSchema.type, "object");
         assert.equal(action.outputSchema.type, "object");
-        assert.deepEqual(action.effects, { localRead: true });
+        assert.equal(action.effects.localRead, true);
+        assert.equal(!!action.effects.dataEgress, false);
+        assert.equal(!!action.effects.externalCost, false);
     }
     assert.equal(plugin.agentCapabilityIds.length, 18);
     assert.ok(plugin.agentActions.zotero_citations.inputSchema.properties.action.enum.includes("insert"));
     assert.ok(plugin.agentActions.zotero_settings.inputSchema.properties.patch);
 });
+
+test("actionEffects declare writes per action; read-only actions stay confirmation-free", () => {
+    const plugin = setup();
+    const expectedWrites = {
+        zotero_library: ["export_statistics_csv"],
+        zotero_ui: ["open_paper_database", "open_intake_dialog"],
+        zotero_paper: ["open_home", "open_note", "refresh_metadata", "refresh_homepage", "recover_binding", "sync_note", "auto_sync_notes", "apply_default_tags", "apply_default_tags_all"],
+        zotero_item: ["delete", "import_annotations", "update", "move_to_library", "remove_from_library"],
+        zotero_attachments: ["import"],
+        zotero_related: ["add", "remove", "refresh", "write_back"],
+        zotero_reading: ["set_state", "set_state_batch", "sync_progress", "sync_library_progress"],
+        zotero_citations: ["insert", "set_form", "edit", "set_style", "refresh_document", "refresh_tree", "sync_connected", "undo"],
+        zotero_export: ["document", "citations"],
+        zotero_import: ["papers", "import_identifier", "import_pdf"],
+        zotero_libraries: ["create", "set_default", "open_database", "sync_item", "sync_all", "intake_candidates", "intake"],
+        zotero_settings: ["update", "complete_onboarding"],
+        zotero_translation: ["submit", "cancel", "cancel_all"],
+        zotero_workflow: []
+    };
+    let actionTotal = 4;
+    for (const [name, writes] of Object.entries(expectedWrites)) {
+        const capability = plugin.agentActions[name];
+        const actions = capability.inputSchema.properties.action.enum;
+        actionTotal += actions.length;
+        const writeSet = new Set(writes);
+        assert.deepEqual(Object.keys(capability.actionEffects).sort(), [...actions].sort(), `${name} actionEffects must cover every action`);
+        assert.equal(capability.effects.localRead, true);
+        assert.equal(capability.effects.localWrite, writes.length > 0, `${name} capability default write flag`);
+        for (const action of actions) {
+            const effect = capability.actionEffects[action];
+            assert.equal(effect.localRead, true, `${name}.${action} localRead`);
+            assert.equal(effect.localWrite === true, writeSet.has(action), `${name}.${action} localWrite must match actual write behavior`);
+            assert.equal(!!effect.dataEgress, false);
+            assert.equal(!!effect.externalCost, false);
+        }
+    }
+    assert.equal(actionTotal, 111, "4 core capabilities + 107 domain actions");
+    for (const name of ["ensure_papers", "write_documents", "refresh_library", "translate_paper"]) {
+        assert.deepEqual(plugin.agentActions[name].effects, { localRead: true, localWrite: true });
+        assert.equal(plugin.agentActions[name].actionEffects, undefined);
+    }
+    assert.deepEqual(plugin.agentActions.zotero_library.actionEffects.list_items, { localRead: true });
+    assert.deepEqual(plugin.agentActions.zotero_library.actionEffects.statistics, { localRead: true });
+    assert.deepEqual(plugin.agentActions.zotero_library.actionEffects.export_statistics_csv, { localRead: true, localWrite: true });
+    assert.deepEqual(plugin.agentActions.zotero_item.actionEffects.delete, { localRead: true, localWrite: true });
+    assert.deepEqual(plugin.agentActions.zotero_item.actionEffects.open_in_zotero, { localRead: true });
+    assert.deepEqual(plugin.agentActions.zotero_ui.actionEffects.open_zotero_link, { localRead: true });
+    assert.deepEqual(plugin.agentActions.zotero_settings.actionEffects.complete_onboarding, { localRead: true, localWrite: true });
+});
+
 
 test("item locator resolves by key, DOI, title, docId and returns candidates on ambiguity", async () => {
     const a = titled("A", "Attention Is All You Need", { DOI: "10.1000/abc" });
@@ -173,50 +270,89 @@ test("zotero_library lists, filters, paginates, and reports diagnostics", async 
     assert.equal((await call(plugin, "zotero_library", { action: "nope" })).envelope.code, "invalid_args");
 });
 
-test("zotero_ui opens plugin surfaces and validates host availability and targets", async () => {
+test("zotero_ui opens all plugin surfaces, opens arbitrary zotero links, and validates failures", async () => {
     const item = titled("A", "Paper A");
     const plugin = setup({ library: { serverID: "server", collections: [], items: [item], importedAt: 1 } });
     const calls = [];
-    plugin.focusDock = () => calls.push("dock");
+    let dockOptions = null;
+    plugin.focusDock = (options) => { dockOptions = options; calls.push("dock"); };
     plugin.openResourcePage = () => calls.push("resource");
     plugin.openSetting = async () => calls.push("settings");
     plugin.openEnvironmentCheck = () => Promise.resolve();
     plugin.openOnboarding = () => calls.push("onboarding");
     plugin.openSecretsVariables = () => calls.push("secrets");
-    plugin.openBindingIssueDialog = async () => {};
-    plugin.openNotePicker = () => {};
-    plugin.openCitationSelector = () => {};
-    plugin.openCitationStyleDialog = () => {};
-    plugin.openExportDialog = () => {};
-    plugin.openImportDialog = () => {};
-    plugin.openAdvancedImportDialog = () => {};
+    plugin.openBindingIssueDialog = async () => calls.push("binding-issues");
+    plugin.openNotePicker = () => calls.push("note-picker");
+    plugin.openCitationSelector = () => calls.push("citation-selector");
+    plugin.openCitationStyleDialog = () => calls.push("citation-style");
+    plugin.openExportDialog = () => calls.push("export-dialog");
+    plugin.openImportDialog = () => calls.push("import-dialog");
+    plugin.openAdvancedImportDialog = () => calls.push("advanced-import");
     plugin.openItemEditDialog = (target) => calls.push(`edit:${target.key}`);
     plugin.openRelatedDialog = (target) => calls.push(`related:${target.key}`);
-    plugin.openReadingStateDialog = (keys) => calls.push(`read:${keys.join(",")}`);
+    let readDialogOptions = null;
+    plugin.openReadingStateDialog = (keys, options) => { readDialogOptions = options; calls.push(`read:${keys.join(",")}`); };
     plugin.openTranslationDialog = (target) => calls.push(`trans:${target.key}`);
-    plugin.openLibraryManager = () => {};
-    plugin.openStatisticsDialog = () => {};
+    plugin.openMoveLibraryDialog = (target) => calls.push(`move:${target.key}`);
+    plugin.openLibraryManager = () => calls.push("library-manager");
+    plugin.openStatisticsDialog = () => calls.push("statistics-dialog");
     plugin.openPaperDatabase = async (name) => calls.push(`db:${name}`);
     plugin.openAnnotationPicker = () => Promise.resolve();
-    plugin.openMoveLibraryDialog = (target) => calls.push(`move:${target.key}`);
-    plugin.fetchAnnotations = async () => [{ key: "ANN1" }];
     plugin.intakeNewPapers = async () => ({ candidates: 0 });
-    const dock = await call(plugin, "zotero_ui", { action: "open_dock" });
+    plugin.fetchAnnotations = async () => [{ key: "ANN1" }];
+    plugin.openZoteroUri = (href) => { calls.push(`uri:${href}`); return true; };
+    plugin.bindings = { "server:A": { serverID: "server", itemKey: "A", parentDocId: "docA" } };
+    const expectOpened = async (args, label) => {
+        const result = await call(plugin, "zotero_ui", args);
+        assert.equal(result.envelope.ok, true, `${label || args.action} should succeed`);
+        return result;
+    };
+    const dock = await expectOpened({ action: "open_dock" });
     assert.equal(dock.envelope.status, "awaiting_user_action");
     assert.equal(dock.envelope.data.opened, true);
-    assert.equal((await call(plugin, "zotero_ui", { action: "open_resource_page" })).envelope.ok, true);
-    assert.equal((await call(plugin, "zotero_ui", { action: "open_settings" })).envelope.ok, true);
-    assert.equal((await call(plugin, "zotero_ui", { action: "open_item_edit_dialog", itemKey: "A" })).envelope.ok, true);
+    assert.deepEqual(dockOptions, { skipSyncProgress: true });
+    const surfaceActions = [
+        "open_resource_page", "open_settings", "open_environment_check", "open_onboarding", "open_secrets",
+        "open_binding_issues", "open_note_picker", "open_citation_selector", "open_citation_style_dialog",
+        "open_export_dialog", "open_import_dialog", "open_advanced_import_dialog", "open_item_edit_dialog",
+        "open_related_dialog", "open_reading_state_dialog", "open_translation_dialog", "open_move_library_dialog",
+        "open_library_manager", "open_statistics_dialog", "open_paper_database", "open_annotation_picker",
+        "open_intake_dialog"
+    ];
+    for (const action of surfaceActions) {
+        await expectOpened({ action, itemKey: "A", name: "库" }, action);
+    }
+    const link = await expectOpened({ action: "open_zotero_link", href: "zotero://select/library/items/A" }, "open_zotero_link");
+    assert.equal(link.envelope.status, "awaiting_user_action");
+    assert.equal(link.envelope.data.href, "zotero://select/library/items/A");
+    plugin.intakeNewPapers = async () => ({ candidates: 2 });
+    assert.match((await call(plugin, "zotero_ui", { action: "open_intake_dialog" })).envelope.summary, /2 条候选/);
     const read = await call(plugin, "zotero_ui", { action: "open_reading_state_dialog", itemKey: "A" });
     assert.deepEqual(read.envelope.data.itemKeys, ["A"]);
+    assert.deepEqual(readDialogOptions, { persist: false });
     const picker = await call(plugin, "zotero_ui", { action: "open_annotation_picker", itemKey: "A" });
     assert.equal(picker.envelope.data.count, 1);
-    assert.ok(calls.includes("edit:A") && calls.includes("read:A"));
+    for (const expected of ["dock", "resource", "onboarding", "secrets", "binding-issues", "note-picker", "citation-selector", "citation-style", "export-dialog", "import-dialog", "advanced-import", "edit:A", "related:A", "read:A", "trans:A", "move:A", "library-manager", "statistics-dialog", "db:库", "uri:zotero://select/library/items/A"]) {
+        assert.ok(calls.includes(expected), `${expected} should be called`);
+    }
     plugin.fetchAnnotations = async () => [];
     assert.equal((await call(plugin, "zotero_ui", { action: "open_annotation_picker", itemKey: "A" })).envelope.code, "not_found");
     assert.equal((await call(plugin, "zotero_ui", { action: "open_item_edit_dialog", itemKey: "MISSING" })).envelope.code, "not_found");
+    assert.equal((await call(plugin, "zotero_ui", { action: "open_related_dialog", itemKey: "MISSING" })).envelope.code, "not_found");
+    assert.equal((await call(plugin, "zotero_ui", { action: "open_zotero_link" })).envelope.code, "invalid_args");
+    assert.equal((await call(plugin, "zotero_ui", { action: "open_zotero_link", href: "https://example.com" })).envelope.code, "invalid_args");
+    plugin.openZoteroUri = () => false;
+    assert.equal((await call(plugin, "zotero_ui", { action: "open_zotero_link", href: "zotero://select/library/items/A" })).envelope.code, "failed");
+    plugin.openZoteroUri = () => { throw new Error("blocked"); };
+    assert.equal((await call(plugin, "zotero_ui", { action: "open_zotero_link", href: "zotero://select/library/items/A" })).envelope.code, "failed");
+    plugin.bindings = {};
+    assert.equal((await call(plugin, "zotero_ui", { action: "open_move_library_dialog", itemKey: "A" })).envelope.code, "not_found");
+    plugin.openBindingIssueDialog = async () => { throw new Error("dialog failed"); };
+    assert.equal((await call(plugin, "zotero_ui", { action: "open_binding_issues" })).envelope.code, "failed");
     plugin.openSetting = undefined;
     assert.equal((await call(plugin, "zotero_ui", { action: "open_settings" })).envelope.code, "unavailable");
+    const env = await call(plugin, "zotero_ui", { action: "open_environment_check" });
+    assert.equal(env.envelope.ok, true);
     assert.equal((await call(plugin, "zotero_ui", { action: "bogus" })).envelope.code, "invalid_args");
     assert.equal((await call(plugin, "zotero_ui", {})).envelope.code, "invalid_args");
 });
@@ -246,14 +382,112 @@ test("zotero_paper handles homepage, note, metadata, binding, sync, and tags", a
     assert.equal((await call(plugin, "zotero_paper", { action: "recover_binding", itemKey: "A", recoveryAction: "rebuild-note" })).envelope.ok, true);
     assert.equal((await call(plugin, "zotero_paper", { action: "recover_binding", itemKey: "A", recoveryAction: "bogus" })).envelope.code, "invalid_args");
     assert.equal((await call(plugin, "zotero_paper", { action: "preview_note_sync", itemKey: "A" })).envelope.ok, true);
-    assert.equal((await call(plugin, "zotero_paper", { action: "sync_note", itemKey: "A" })).envelope.ok, true);
-    plugin.syncNote = async () => { const error = new Error("Precondition failed"); error.status = 412; throw error; };
-    assert.equal((await call(plugin, "zotero_paper", { action: "sync_note", itemKey: "A" })).envelope.code, "conflict");
-    assert.equal((await call(plugin, "zotero_paper", { action: "auto_sync_notes" })).envelope.data.failed, 1);
     assert.equal((await call(plugin, "zotero_paper", { action: "apply_default_tags", itemKey: "A" })).envelope.data.applied, true);
     assert.equal((await call(plugin, "zotero_paper", { action: "apply_default_tags_all" })).envelope.data.applied, 3);
     assert.equal((await call(plugin, "zotero_paper", { action: "open_home", itemKey: "MISSING" })).envelope.code, "not_found");
     assert.equal((await call(plugin, "zotero_paper", { action: "open_home" })).envelope.code, "invalid_args");
+});
+test("zotero_paper batches open_home, open_note, and refresh_metadata", async () => {
+    const a = titled("A", "Paper A");
+    const b = titled("B", "Paper B");
+    const plugin = setup({ library: { serverID: "server", collections: [], items: [a, b], importedAt: 1 } });
+    const calls = [];
+    plugin.createOrOpen = async (item, options) => { calls.push(`open:${item.key}:${options.openTarget}`); return { status: "opened", parentDocId: `doc-${item.key}`, noteDocId: `note-${item.key}` }; };
+    plugin.refreshMetadata = async (item) => { calls.push(`refresh:${item.key}`); return item.key === "B" ? { status: "skipped" } : { status: "refreshed", parentDocId: `doc-${item.key}` }; };
+    const home = await call(plugin, "zotero_paper", { action: "open_home", itemKeys: ["A", "B"] });
+    assert.equal(home.envelope.data.count, 2);
+    assert.equal(home.envelope.data.failed, 0);
+    assert.equal(home.envelope.data.results.every((row) => row.ok && row.status === "opened"), true);
+    const note = await call(plugin, "zotero_paper", { action: "open_note", items: [{ itemKey: "A" }] });
+    assert.equal(note.envelope.data.results[0].noteDocId, "note-A");
+    const refreshed = await call(plugin, "zotero_paper", { action: "refresh_metadata", itemKeys: ["A", "B"] });
+    assert.equal(refreshed.envelope.data.count, 2);
+    assert.equal(refreshed.envelope.data.failed, 1);
+    assert.equal(refreshed.envelope.data.results[1].ok, false);
+    assert.equal(refreshed.envelope.data.results[1].code, "not_found");
+    assert.ok(calls.includes("open:A:home") && calls.includes("open:B:home") && calls.includes("open:A:note") && calls.includes("refresh:B"));
+    assert.equal((await call(plugin, "zotero_paper", { action: "open_home", itemKeys: [] })).envelope.code, "invalid_args");
+    assert.equal((await call(plugin, "zotero_paper", { action: "open_home", itemKeys: ["MISSING"] })).envelope.code, "not_found");
+});
+
+test("zotero_paper sync_note reuses the preview/confirm dialog and never writes before confirmation", async () => {
+    const item = titled("A", "Paper A");
+    const plugin = setup({ library: { serverID: "server", collections: [], items: [item], importedAt: 1 } });
+    plugin.bindings = { "server:A": { serverID: "server", itemKey: "A", parentDocId: "docA", noteDocId: "noteA", noteHash: "old" } };
+    let syncCalls = 0;
+    plugin.syncNote = async () => { syncCalls += 1; };
+    plugin.saveBinding = async () => {};
+    plugin.prepareNoteSyncPreview = async () => ({ rawMarkdown: "# T", markdown: "# T", convertedHTML: "<h1>T</h1>", sanitized: { html: "<h1>T</h1>", warnings: [] } });
+    plugin.reportFailure = () => {};
+    const dom = installSyncDialogDom();
+    try {
+        const waiting = await call(plugin, "zotero_paper", { action: "sync_note", itemKey: "A" });
+        assert.equal(waiting.envelope.ok, true);
+        assert.equal(waiting.envelope.status, "awaiting_confirmation");
+        assert.equal(waiting.envelope.data.requiresConfirmation, true);
+        assert.equal(waiting.envelope.data.confirmationMode, "note-sync-preview");
+        assert.equal(syncCalls, 0);
+        assert.equal(dom.dialogs.length, 1);
+        await dom.latest.buttons[0].click();
+        await tick();
+        assert.equal(syncCalls, 0, "cancel must not write");
+        const second = await call(plugin, "zotero_paper", { action: "sync_note", itemKey: "A" });
+        assert.equal(second.envelope.status, "awaiting_confirmation");
+        assert.equal(dom.dialogs.length, 2);
+        await dom.latest.buttons[1].click();
+        await tick();
+        assert.equal(syncCalls, 1, "confirm must write");
+        assert.ok(plugin.bindings["server:A"].noteHash);
+        plugin.prepareNoteSyncPreview = async () => { throw new Error("export failed"); };
+        const failed = await call(plugin, "zotero_paper", { action: "sync_note", itemKey: "A" });
+        assert.equal(failed.envelope.ok, false);
+        assert.equal(failed.envelope.code, "failed");
+        assert.equal(syncCalls, 1);
+    } finally {
+        dom.restore();
+    }
+});
+
+test("zotero_paper auto_sync_notes previews and confirms each changed Note sequentially", async () => {
+    const a = titled("A", "Paper A");
+    const b = titled("B", "Paper B");
+    const plugin = setup({ library: { serverID: "server", collections: [], items: [a, b], importedAt: 1 } });
+    plugin.bindings = {
+        "server:A": { serverID: "server", itemKey: "A", parentDocId: "docA", noteDocId: "noteA", noteHash: "oldA" },
+        "server:B": { serverID: "server", itemKey: "B", parentDocId: "docB", noteDocId: "noteB", noteHash: "oldB" }
+    };
+    plugin.zoteroPage = async () => ({ serverID: "server" });
+    plugin.request = async (url, body) => url === "/api/lute/copyStdMarkdown" ? `# Note ${body.id}` : "";
+    let syncCalls = 0;
+    plugin.syncNote = async () => { syncCalls += 1; };
+    plugin.saveBinding = async () => {};
+    plugin.prepareNoteSyncPreview = async (binding) => ({ rawMarkdown: `# ${binding.noteDocId}`, markdown: `# ${binding.noteDocId}`, convertedHTML: "<h1>T</h1>", sanitized: { html: "<h1>T</h1>", warnings: [] } });
+    plugin.reportFailure = () => {};
+    const dom = installSyncDialogDom();
+    try {
+        const waiting = await call(plugin, "zotero_paper", { action: "auto_sync_notes" });
+        assert.equal(waiting.envelope.ok, true);
+        assert.equal(waiting.envelope.status, "awaiting_confirmation");
+        assert.equal(waiting.envelope.data.count, 2);
+        assert.deepEqual(waiting.envelope.data.itemKeys, ["A", "B"]);
+        assert.equal(syncCalls, 0);
+        assert.equal(dom.dialogs.length, 1);
+        await dom.latest.buttons[1].click();
+        for (let attempt = 0; attempt < 50 && dom.dialogs.length < 2; attempt += 1) await tick();
+        assert.equal(syncCalls, 1);
+        assert.equal(dom.dialogs.length, 2);
+        await dom.latest.buttons[0].click();
+        await tick();
+        assert.equal(syncCalls, 1, "cancelled Note must not be written");
+    } finally {
+        dom.restore();
+    }
+    const idle = setup({ library: { serverID: "server", collections: [], items: [a], importedAt: 1 } });
+    idle.zoteroPage = async () => ({ serverID: "server" });
+    const idleResult = await call(idle, "zotero_paper", { action: "auto_sync_notes" });
+    assert.match(idleResult.envelope.summary, /没有需要回传/);
+    idle.zoteroPage = async () => { throw new Error("offline"); };
+    assert.equal((await call(idle, "zotero_paper", { action: "auto_sync_notes" })).envelope.code, "failed");
 });
 
 test("zotero_item edits, reads annotations, moves libraries, and never deletes before confirmation", async () => {
@@ -760,4 +994,77 @@ test("translate_paper validates mode and missing items", async () => {
     assert.equal((await call(plugin, "translate_paper", { itemKey: "A", mode: "bogus" })).envelope.code, "invalid_args");
     assert.equal((await call(plugin, "translate_paper", { itemKey: "A" })).envelope.code, "invalid_args");
     assert.equal((await call(plugin, "translate_paper", { itemKey: "MISSING", mode: "mono" })).envelope.code, "not_found");
+});
+test("ensure_papers validates paper payload and reports writer failure", async () => {
+    const plugin = setup();
+    plugin.ensurePapers = async (papers, options) => papers.map((paper) => ({ itemKey: "A", itemStatus: "created", title: paper.title, forceCreate: options.forceCreate }));
+    const ok = await call(plugin, "ensure_papers", { papers: [{ title: "Paper" }], forceCreate: true });
+    assert.equal(ok.envelope.ok, true);
+    assert.equal(ok.envelope.data.papers[0].forceCreate, true);
+    assert.equal((await call(plugin, "ensure_papers", {})).envelope.code, "invalid_args");
+    assert.equal((await call(plugin, "ensure_papers", { papers: [] })).envelope.code, "invalid_args");
+    assert.equal((await call(plugin, "ensure_papers", { papers: "bad" })).envelope.code, "invalid_args");
+    assert.equal((await call(plugin, "ensure_papers", { papers: Array.from({ length: 51 }, (_, index) => ({ title: `Paper ${index}` })) })).envelope.code, "invalid_args");
+    assert.equal((await call(plugin, "ensure_papers", { papers: [null] })).envelope.code, "invalid_args");
+    assert.equal((await call(plugin, "ensure_papers", { papers: [{}] })).envelope.code, "invalid_args");
+    assert.equal((await call(plugin, "ensure_papers", { papers: [{ title: "   " }] })).envelope.code, "invalid_args");
+    assert.equal((await call(plugin, "ensure_papers", { papers: [{ title: "Paper" }], forceCreate: "yes" })).envelope.code, "invalid_args");
+    plugin.ensurePapers = async () => { throw new Error("zotero down"); };
+    const failed = await call(plugin, "ensure_papers", { papers: [{ title: "Paper" }] });
+    assert.equal(failed.envelope.ok, false);
+    assert.equal(failed.envelope.code, "failed");
+});
+
+test("refresh_library reports invalid notify and refresh failures", async () => {
+    const plugin = setup();
+    plugin.refreshLibrary = async () => {};
+    const ok = await call(plugin, "refresh_library", {});
+    assert.equal(ok.envelope.ok, true);
+    assert.equal(ok.envelope.data.items, 0);
+    assert.equal((await call(plugin, "refresh_library", { notify: "yes" })).envelope.code, "invalid_args");
+    plugin.refreshLibrary = async () => { throw new Error("refresh failed"); };
+    const failed = await call(plugin, "refresh_library", {});
+    assert.equal(failed.envelope.ok, false);
+    assert.equal(failed.envelope.code, "failed");
+    assert.match(failed.envelope.error, /refresh failed/);
+});
+
+test("zotero_library reports failures for statistics, export, connection, environment, and binding checks", async () => {
+    const plugin = setup();
+    plugin.collectStatistics = async () => { throw new Error("stats failed"); };
+    assert.equal((await call(plugin, "zotero_library", { action: "statistics" })).envelope.code, "failed");
+    plugin.collectStatistics = async () => ({ totals: { items: 0 } });
+    plugin.exportStatisticsCsv = async () => { throw new Error("disk full"); };
+    assert.equal((await call(plugin, "zotero_library", { action: "export_statistics_csv" })).envelope.code, "failed");
+    plugin.zoteroPage = async () => ({});
+    const conn = await call(plugin, "zotero_library", { action: "check_connection" });
+    assert.equal(conn.envelope.code, "failed");
+    assert.match(conn.envelope.error, /Zotero 10\+ required/);
+    plugin.zoteroPage = async () => { throw new Error("offline"); };
+    assert.equal((await call(plugin, "zotero_library", { action: "check_connection" })).envelope.code, "failed");
+    plugin.agentEnvironmentReport = async () => ({ rows: [], checks: {} });
+    assert.equal((await call(plugin, "zotero_library", { action: "environment_check" })).envelope.ok, true);
+    plugin.agentEnvironmentReport = async () => { throw new Error("env failed"); };
+    assert.equal((await call(plugin, "zotero_library", { action: "environment_check" })).envelope.code, "failed");
+    plugin.inspectBindingIssues = async () => { throw new Error("binding failed"); };
+    assert.equal((await call(plugin, "zotero_library", { action: "binding_check" })).envelope.code, "failed");
+    plugin.inspectBindingIssues = async () => [{ item: { key: "A", data: { title: "Paper" } }, itemKey: "A", binding: { parentDocId: "d1", noteDocId: "d2" }, inspection: { boundParentExists: false, boundNoteExists: true } }];
+    const issues = await call(plugin, "zotero_library", { action: "binding_check" });
+    assert.equal(issues.envelope.data.count, 1);
+    plugin.collectStatistics = async () => ({ totals: { items: 0 } });
+    plugin.exportStatisticsCsv = async () => ({ path: "data/storage/petal/stat.csv", rows: 0 });
+    const exported = await call(plugin, "zotero_library", { action: "export_statistics_csv" });
+    assert.equal(exported.envelope.ok, true);
+});
+
+test("zotero_settings complete_onboarding writes the flag and reports write failure", async () => {
+    const plugin = setup();
+    const done = await call(plugin, "zotero_settings", { action: "complete_onboarding" });
+    assert.equal(done.envelope.ok, true);
+    assert.equal(done.envelope.data.onboardingCompleted, true);
+    assert.equal(plugin.settings.onboardingCompleted, true);
+    plugin.updateSettings = async () => { throw new Error("settings write failed"); };
+    const failed = await call(plugin, "zotero_settings", { action: "complete_onboarding" });
+    assert.equal(failed.envelope.ok, false);
+    assert.equal(failed.envelope.code, "failed");
 });

@@ -82,7 +82,26 @@ test("agent capabilities register through the host addAgentCapability API", asyn
     plugin.registerAgentActions();
     assert.deepEqual(registered.map((action) => action.name).sort(), ["ensure_papers","refresh_library","translate_paper","write_documents","zotero_attachments","zotero_citations","zotero_export","zotero_import","zotero_item","zotero_libraries","zotero_library","zotero_paper","zotero_reading","zotero_related","zotero_settings","zotero_translation","zotero_ui","zotero_workflow"]);
     assert.equal(registered.every((action) => typeof action.handler === "function" && action.description && action.title), true);
-    assert.equal(registered.every((action) => action.effects && action.effects.localRead === true && !action.effects.localWrite && !action.effects.dataEgress && !action.effects.externalCost), true);
+    const byName = Object.fromEntries(registered.map((action) => [action.name, action]));
+    for (const action of registered) {
+        assert.equal(action.effects.localRead, true);
+        assert.equal(!!action.effects.dataEgress, false);
+        assert.equal(!!action.effects.externalCost, false);
+    }
+    for (const name of ["ensure_papers", "write_documents", "refresh_library", "translate_paper"]) {
+        assert.equal(byName[name].effects.localWrite, true, `${name} must declare localWrite`);
+        assert.equal(byName[name].actionEffects, undefined);
+    }
+    assert.equal(byName.zotero_library.effects.localWrite, true);
+    assert.deepEqual(byName.zotero_library.actionEffects.list_items, { localRead: true });
+    assert.deepEqual(byName.zotero_library.actionEffects.export_statistics_csv, { localRead: true, localWrite: true });
+    assert.deepEqual(byName.zotero_item.actionEffects.preview_delete, { localRead: true });
+    assert.deepEqual(byName.zotero_item.actionEffects.update, { localRead: true, localWrite: true });
+    assert.deepEqual(byName.zotero_ui.actionEffects.open_zotero_link, { localRead: true });
+    assert.deepEqual(byName.zotero_ui.actionEffects.open_paper_database, { localRead: true, localWrite: true });
+    assert.deepEqual(byName.zotero_settings.actionEffects.complete_onboarding, { localRead: true, localWrite: true });
+    assert.deepEqual(byName.zotero_workflow.effects, { localRead: true, localWrite: false });
+    assert.deepEqual(byName.zotero_workflow.actionEffects.status, { localRead: true });
     assert.equal(plugin.agentCapabilityIds.length, 18);
     const translate = registered.find((action) => action.name === "translate_paper");
     assert.deepEqual(translate.inputSchema.properties.mode.enum, ["mono", "dual"]);

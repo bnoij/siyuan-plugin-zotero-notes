@@ -148,6 +148,22 @@ test("concurrent Note rebuild holds the item lock and creates once", async () =>
 });
 
 
+test("inspectBindingDocuments does not create the root document when the paper path is missing", async () => {
+    const { plugin, item, binding } = setupPlugin({ parentExists: false, noteExists: false });
+    binding.path = "";
+    plugin.settings = { ...plugin.settings, notebook: "nb", rootName: "Zotero" };
+    const calls = [];
+    plugin.request = async (url, data = {}) => {
+        calls.push({ url, data });
+        if (url === "/api/query/sql") return [];
+        if (url === "/api/filetree/getIDsByHPath") return [];
+        return null;
+    };
+    const inspection = await plugin.inspectBindingDocuments(binding, item);
+    assert.equal(inspection.parentPath, "/Zotero/Paper");
+    assert.equal(calls.some((call) => call.url === "/api/filetree/createDocWithMd"), false);
+});
+
 test("missing bound paper with a same-title candidate uses paper recovery mode", async () => {
     const { plugin, item, binding } = setupPlugin({ parentExists: false, noteExists: false });
     const request = plugin.request;

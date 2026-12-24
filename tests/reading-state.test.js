@@ -175,6 +175,32 @@ test("refreshReadingState reads the attributes and updates the cache", async () 
     assert.equal(plugin.saved[0].name, "reading-state.json");
 });
 
+test("refreshReadingState with persist=false returns attribute state without writing cache or storage", async () => {
+    const plugin = makeStatePlugin({
+        readingState: { "server:PAPER1": { status: "", progress: null, updatedAt: 5 } },
+        request: async () => ({ [ATTR_READ_STATUS]: "read", [ATTR_READ_PROGRESS]: "100" })
+    });
+    bindPaper(plugin);
+    const state = await plugin.refreshReadingState("PAPER1", { persist: false });
+    assert.equal(state.status, "read");
+    assert.equal(state.progress, 100);
+    assert.deepEqual(plugin.readingState, { "server:PAPER1": { status: "", progress: null, updatedAt: 5 } });
+    assert.equal(plugin.saved.length, 0);
+});
+
+test("refreshReadingState with persist=false returns empty for blank attributes without clearing cache", async () => {
+    const plugin = makeStatePlugin({
+        readingState: { "server:PAPER1": { status: "reading", progress: 20, updatedAt: 5 } },
+        request: async () => ({})
+    });
+    bindPaper(plugin);
+    const state = await plugin.refreshReadingState("PAPER1", { persist: false });
+    assert.equal(state.status, "");
+    assert.equal(state.progress, null);
+    assert.equal(plugin.readingState["server:PAPER1"].status, "reading");
+    assert.equal(plugin.saved.length, 0);
+});
+
 test("refreshReadingState returns the cached state when there is no paper page", async () => {
     const plugin = makeStatePlugin({ readingState: { "server:PAPER1": { status: "shelved", progress: 12, updatedAt: 3 } } });
     plugin.library.items = [remoteItem("PAPER1")];

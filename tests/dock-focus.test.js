@@ -37,6 +37,17 @@ test("focusDock leaves an already open dock panel alone", () => {
     assert.deepEqual(item.clicks, []);
 });
 
+test("focusDock skips reading progress sync when asked for a read-only agent open", () => {
+    const plugin = makePlugin();
+    plugin.library = { items: [{ key: "A" }] };
+    let synced = 0;
+    plugin.syncReadingProgressForLibrary = () => { synced += 1; };
+    withDockItems([], () => plugin.focusDock({ skipSyncProgress: true }));
+    assert.equal(synced, 0);
+    withDockItems([], () => plugin.focusDock());
+    assert.equal(synced, 1);
+});
+
 test("focusDock stays safe when the host exposes no dock items", () => {
     const plugin = makePlugin();
     assert.doesNotThrow(() => withDockItems([], () => plugin.focusDock()));

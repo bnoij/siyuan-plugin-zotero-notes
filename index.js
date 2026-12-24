@@ -1441,6 +1441,29 @@ const AGENT_OUTPUT_SCHEMA = {
     required: ["ok", "status"]
 };
 
+// 写效果按实际 handler 是否写用户数据判定：写 Zotero、思源文档/块/属性/资源、插件设置、队列/文件或读取进度回写。
+// 核心能力没有 action 参数，值为 "*" 表示整个能力声明 localWrite；领域能力列出会写数据的 action，其余 action 仅声明 localRead。
+const AGENT_WRITE_ACTIONS = {
+    ensure_papers: "*",
+    write_documents: "*",
+    refresh_library: "*",
+    translate_paper: "*",
+    zotero_library: ["export_statistics_csv"],
+    zotero_ui: ["open_paper_database", "open_intake_dialog"],
+    zotero_paper: ["open_home", "open_note", "refresh_metadata", "refresh_homepage", "recover_binding", "sync_note", "auto_sync_notes", "apply_default_tags", "apply_default_tags_all"],
+    zotero_item: ["delete", "import_annotations", "update", "move_to_library", "remove_from_library"],
+    zotero_attachments: ["import"],
+    zotero_related: ["add", "remove", "refresh", "write_back"],
+    zotero_reading: ["set_state", "set_state_batch", "sync_progress", "sync_library_progress"],
+    zotero_citations: ["insert", "set_form", "edit", "set_style", "refresh_document", "refresh_tree", "sync_connected", "undo"],
+    zotero_export: ["document", "citations"],
+    zotero_import: ["papers", "import_identifier", "import_pdf"],
+    zotero_libraries: ["create", "set_default", "open_database", "sync_item", "sync_all", "intake_candidates", "intake"],
+    zotero_settings: ["update", "complete_onboarding"],
+    zotero_translation: ["submit", "cancel", "cancel_all"],
+    zotero_workflow: []
+};
+
 const AGENT_LOCATOR_PROPERTIES = {
     itemKey: { type: "string", description: "Zotero item key; exact match." },
     doi: { type: "string", description: "DOI; may include doi: or https://doi.org/ prefix." },
@@ -1644,9 +1667,9 @@ class ZoteroNotesPlugin extends Plugin {
         input.focus();
     }
 
-    focusDock() {
+    focusDock(options = {}) {
         this.render();
-        if (this.library?.items?.length) this.syncReadingProgressForLibrary();
+        if (options.skipSyncProgress !== true && this.library?.items?.length) this.syncReadingProgressForLibrary();
         // Dock 面板关闭时，宿主的 dock 图标才是把面板唤出来的入口；已经打开时不能再点，否则会被切回去。
         const items = typeof document !== "undefined" && typeof document.querySelectorAll === "function"
             ? [...document.querySelectorAll(".dock__item")]
@@ -1896,16 +1919,40 @@ class ZoteroNotesPlugin extends Plugin {
         }
     }
 
-    agentCapabilitySpec(name, title, description, inputSchema, handler) {
+    agentActionEffects(actions, writeActions = []) {
+        const writes = new Set(writeActions);
+        const map = {};
+        for (const action of actions) {
+            map[action] = writes.has(action)
+                ? { localRead: true, localWrite: true }
+                : { localRead: true };
+        }
+        return map;
+    }
+
+    agentCapabilitySpec(name, title, description, inputSchema, handler, options = {}) {
         const rawHandler = typeof handler === "function" ? handler : async () => ({ summary: "已完成" });
+        const actionEnum = Array.isArray(inputSchema?.properties?.action?.enum) ? inputSchema.properties.action.enum : null;
+        const declaredWrites = AGENT_WRITE_ACTIONS[name];
+        const writeActions = Array.isArray(declaredWrites) ? declaredWrites : [];
+        const effects = options.effects && typeof options.effects === "object"
+            ? { ...options.effects }
+            : (actionEnum
+                ? { localRead: true, localWrite: writeActions.length > 0 }
+                : { localRead: true, localWrite: declaredWrites === "*" });
+        const actionEffects = options.actionEffects && typeof options.actionEffects === "object" && !Array.isArray(options.actionEffects)
+            ? { ...options.actionEffects }
+            : (actionEnum ? this.agentActionEffects(actionEnum, writeActions) : null);
         return {
             name,
             title,
             description,
             inputSchema: { type: "object", ...(inputSchema || {}) },
             outputSchema: AGENT_OUTPUT_SCHEMA,
-            // The host skips confirmation for plugin browser capabilities only when read-only effects are explicitly declared.
-            effects: { localRead: true },
+            // Host rule: plugin browser capabilities skip confirmation only for actions explicitly declared read-only.
+            // Write actions must declare localWrite so the host restores its confirm gate; destructive dialog gating stays in the plugin.
+            effects,
+            ...(actionEffects ? { actionEffects } : {}),
             handler: async (args) => {
                 try {
                     const outcome = await rawHandler(args || {});
@@ -2482,7 +2529,7 @@ class ZoteroNotesPlugin extends Plugin {
 
     agentUiCapabilitySpecs() {
         const actions = [
-            "open_dock", "open_resource_page", "open_settings", "open_environment_check", "open_onboarding", "open_secrets",
+            "open_dock", "open_resource_page", "open_zotero_link", "open_settings", "open_environment_check", "open_onboarding", "open_secrets",
             "open_binding_issues", "open_note_picker", "open_citation_selector", "open_citation_style_dialog", "open_export_dialog",
             "open_import_dialog", "open_advanced_import_dialog", "open_item_edit_dialog", "open_related_dialog",
             "open_reading_state_dialog", "open_translation_dialog", "open_move_library_dialog", "open_library_manager",
@@ -2493,7 +2540,8 @@ class ZoteroNotesPlugin extends Plugin {
             ...AGENT_LOCATOR_PROPERTIES,
             itemKeys: { type: "array", items: { type: "string" }, description: "Multiple item keys for batch UI actions." },
             items: { type: "array", items: { type: "object" }, description: "Multiple item locators for batch UI actions." },
-            name: { type: "string", description: "Paper library database name for open_paper_database." }
+            name: { type: "string", description: "Paper library database name for open_paper_database." },
+            href: { type: "string", description: "A zotero:// link for open_zotero_link (any zotero:// URL, e.g. citation/select/open-pdf link)." }
         };
         const opened = (summary, next, data = {}) => ({
             status: "awaiting_user_action",
@@ -2509,12 +2557,24 @@ class ZoteroNotesPlugin extends Plugin {
                 { properties, required: ["action"] },
                 (args) => this.runAgentCapability("zotero_ui", actions, {
                     open_dock: async () => {
-                        this.focusDock();
+                        this.focusDock({ skipSyncProgress: true });
                         return opened("已打开/聚焦 Zotero 文库面板", "可在面板中选择条目后继续使用其它能力。");
                     },
                     open_resource_page: async () => {
                         this.openResourcePage();
                         return opened("已打开 Zotero 资源页");
+                    },
+                    open_zotero_link: async (a) => {
+                        const href = this.agentText(a.href, "href", { required: true });
+                        if (!/^zotero:\/\//i.test(href)) throw agentFailure("invalid_args", "href 必须是 zotero:// 链接", "请传入引用、条目、PDF 或标注的 zotero:// 链接。");
+                        let isOpened = false;
+                        try {
+                            isOpened = this.openZoteroUri(href);
+                        } catch (error) {
+                            throw agentFailure("failed", `打开 Zotero 链接失败：${errorMessage(error)}`, "请确认思源桌面端允许打开 zotero:// 链接。");
+                        }
+                        if (!isOpened) throw agentFailure("failed", "无法打开 Zotero 链接", "请确认链接格式有效且思源桌面端可调用系统链接。");
+                        return opened("已在 Zotero 中打开该链接", "Zotero 已处理该链接；如需继续操作请回到思源。", { href });
                     },
                     open_settings: async () => {
                         if (typeof this.openSetting !== "function") throw agentFailure("unavailable", "当前宿主未提供插件设置入口", "请从思源插件设置中打开本插件设置。");
@@ -2574,7 +2634,7 @@ class ZoteroNotesPlugin extends Plugin {
                     },
                     open_reading_state_dialog: async (a) => {
                         const items = await this.resolveAgentItems(a, { max: 100 });
-                        this.openReadingStateDialog(items.map((item) => item.key));
+                        this.openReadingStateDialog(items.map((item) => item.key), { persist: false });
                         return opened(`已打开阅读状态对话框（${items.length} 条）`, "如需直接设置，可用 zotero_reading set_state。", { itemKeys: items.map((item) => item.key) });
                     },
                     open_translation_dialog: async (a) => {
@@ -2629,6 +2689,8 @@ class ZoteroNotesPlugin extends Plugin {
         const properties = {
             action: { type: "string", enum: actions, description: actions.join(" | ") },
             ...AGENT_LOCATOR_PROPERTIES,
+            items: { type: "array", items: { type: "object" }, description: "Batch item locators for open_home, open_note, or refresh_metadata (mirrors the resource page batch actions)." },
+            itemKeys: { type: "array", items: { type: "string" }, description: "Batch item keys for open_home, open_note, or refresh_metadata." },
             recoveryAction: { type: "string", enum: ["rebuild-note", "rebind-note", "rebuild-paper", "rebind-paper"], description: "Recovery action for recover_binding." }
         };
         const requireBinding = (item, withNote = false) => {
@@ -2641,6 +2703,44 @@ class ZoteroNotesPlugin extends Plugin {
             }
             return binding;
         };
+        const isBatchRequest = (a) => Array.isArray(a?.items) || Array.isArray(a?.itemKeys);
+        const runBatch = async (a, operation) => {
+            const items = await this.resolveAgentItems(a, { max: 100 });
+            const results = [];
+            for (const item of items) {
+                try {
+                    const outcome = await operation(item);
+                    results.push({ itemKey: item.key, title: itemTitle(item), ok: true, ...(outcome || {}) });
+                } catch (error) {
+                    const info = error?.agentError;
+                    results.push({ itemKey: item.key, title: itemTitle(item), ok: false, code: info?.code || "failed", error: info?.message || errorMessage(error) });
+                }
+            }
+            const failed = results.filter((row) => !row.ok).length;
+            return { results, count: results.length, failed };
+        };
+        const openPaperTarget = async (item, target) => {
+            const label = target === "home" ? "论文首页" : "Note";
+            const binding = this.bindings?.[this.bindingKey(item.key)];
+            if (binding?.parentDocId) {
+                const inspection = await this.inspectBindingDocuments(binding, item);
+                if (!inspection.boundParentExists || !inspection.boundNoteExists) {
+                    const pending = this.openBindingRecovery(item, binding, inspection);
+                    if (pending && typeof pending.catch === "function") pending.catch((error) => this.notify?.(errorMessage(error), FAILURE_MESSAGE_MS));
+                    return { status: "awaiting_user_action", recoveryMode: inspection.recoveryMode, inspection };
+                }
+            }
+            const result = await this.createOrOpen(item, { openTarget: target });
+            if (result?.status === "failed") throw agentFailure("failed", `无法创建或打开${label}（请先在设置中选择笔记本）`, "调用 zotero_settings update 设置 notebook 后重试。");
+            if (result?.status === "recovery-required") throw agentFailure("failed", "论文绑定需要恢复", "调用 zotero_paper inspect_binding 查看详情，再调用 recover_binding。");
+            return { status: "opened", ...(result || {}) };
+        };
+        const refreshMetadataForAgent = async (item) => {
+            const result = await this.refreshMetadata(item, { notify: false });
+            if (!result || result.status === "skipped") throw agentFailure("not_found", "无法刷新元数据：条目未绑定论文页或 Zotero 不可用", "请先创建论文页并确认 Zotero 已启动；可调用 zotero_paper open_home 后重试。");
+            if (result.status === "failed") throw agentFailure("failed", result.error || "刷新元数据失败", "请检查 Zotero 连接后重试。");
+            return { itemKey: item.key, ...result };
+        };
         return [
             this.agentCapabilitySpec(
                 "zotero_paper",
@@ -2650,65 +2750,71 @@ class ZoteroNotesPlugin extends Plugin {
                 (args) => this.runAgentCapability("zotero_paper", actions, {
                     open_home: async (a) => {
                         const target = "home";
-                        const item = await this.resolveAgentItem(a);
-                        const binding = this.bindings?.[this.bindingKey(item.key)];
-                        if (binding?.parentDocId) {
-                            const inspection = await this.inspectBindingDocuments(binding, item);
-                            if (!inspection.boundParentExists || !inspection.boundNoteExists) {
-                                const pending = this.openBindingRecovery(item, binding, inspection);
-                                if (pending && typeof pending.catch === "function") pending.catch((error) => this.notify?.(errorMessage(error), FAILURE_MESSAGE_MS));
-                                return {
-                                    status: "awaiting_user_action",
-                                    summary: `检测到 ${itemTitle(item)} 的绑定文档缺失，已打开恢复对话框`,
-                                    data: { itemKey: item.key, recoveryMode: inspection.recoveryMode, inspection },
-                                    next: "请用户在恢复对话框中选择动作；或直接调用 zotero_paper recover_binding 并指定 recoveryAction。"
-                                };
-                            }
+                        if (isBatchRequest(a)) {
+                            const batch = await runBatch(a, (item) => openPaperTarget(item, target));
+                            return {
+                                summary: `已批量处理 ${batch.count} 篇论文首页${batch.failed ? `，失败 ${batch.failed} 篇` : ""}`,
+                                data: batch,
+                                next: batch.failed ? "检查 results 中 ok=false 的项后重试；需要恢复绑定的条目可调用 inspect_binding / recover_binding。" : "论文首页已打开；可继续调用 open_note 或 refresh_metadata。"
+                            };
                         }
-                        const result = await this.createOrOpen(item, { openTarget: target });
-                        if (result?.status === "failed") throw agentFailure("failed", "无法创建或打开论文首页（请先在设置中选择笔记本）", "调用 zotero_settings update 设置 notebook 后重试。");
-                        if (result?.status === "recovery-required") throw agentFailure("failed", "论文绑定需要恢复", "调用 zotero_paper inspect_binding 查看详情，再调用 recover_binding。");
+                        const item = await this.resolveAgentItem(a);
+                        const outcome = await openPaperTarget(item, target);
+                        if (outcome.status === "awaiting_user_action") {
+                            return {
+                                status: "awaiting_user_action",
+                                summary: `检测到 ${itemTitle(item)} 的绑定文档缺失，已打开恢复对话框`,
+                                data: { itemKey: item.key, recoveryMode: outcome.recoveryMode, inspection: outcome.inspection },
+                                next: "请用户在恢复对话框中选择动作；或直接调用 zotero_paper recover_binding 并指定 recoveryAction。"
+                            };
+                        }
                         return {
                             summary: `已打开论文首页：${itemTitle(item)}`,
-                            data: { itemKey: item.key, ...result },
+                            data: { itemKey: item.key, ...outcome },
                             next: "首页会自动刷新元数据；可继续调用 refresh_metadata 或 open_note。"
                         };
                     },
                     open_note: async (a) => {
                         const target = "note";
-                        const item = await this.resolveAgentItem(a);
-                        const binding = this.bindings?.[this.bindingKey(item.key)];
-                        if (binding?.parentDocId) {
-                            const inspection = await this.inspectBindingDocuments(binding, item);
-                            if (!inspection.boundParentExists || !inspection.boundNoteExists) {
-                                const pending = this.openBindingRecovery(item, binding, inspection);
-                                if (pending && typeof pending.catch === "function") pending.catch((error) => this.notify?.(errorMessage(error), FAILURE_MESSAGE_MS));
-                                return {
-                                    status: "awaiting_user_action",
-                                    summary: `检测到 ${itemTitle(item)} 的绑定文档缺失，已打开恢复对话框`,
-                                    data: { itemKey: item.key, recoveryMode: inspection.recoveryMode, inspection },
-                                    next: "请用户在恢复对话框中选择动作；或直接调用 zotero_paper recover_binding 并指定 recoveryAction。"
-                                };
-                            }
+                        if (isBatchRequest(a)) {
+                            const batch = await runBatch(a, (item) => openPaperTarget(item, target));
+                            return {
+                                summary: `已批量处理 ${batch.count} 篇论文 Note${batch.failed ? `，失败 ${batch.failed} 篇` : ""}`,
+                                data: batch,
+                                next: batch.failed ? "检查 results 中 ok=false 的项后重试；需要恢复绑定的条目可调用 inspect_binding / recover_binding。" : "Note 已打开；可继续调用 preview_note_sync 预览回传。"
+                            };
                         }
-                        const result = await this.createOrOpen(item, { openTarget: target });
-                        if (result?.status === "failed") throw agentFailure("failed", "无法创建或打开 Note（请先在设置中选择笔记本）", "调用 zotero_settings update 设置 notebook 后重试。");
-                        if (result?.status === "recovery-required") throw agentFailure("failed", "论文绑定需要恢复", "调用 zotero_paper inspect_binding 查看详情，再调用 recover_binding。");
+                        const item = await this.resolveAgentItem(a);
+                        const outcome = await openPaperTarget(item, target);
+                        if (outcome.status === "awaiting_user_action") {
+                            return {
+                                status: "awaiting_user_action",
+                                summary: `检测到 ${itemTitle(item)} 的绑定文档缺失，已打开恢复对话框`,
+                                data: { itemKey: item.key, recoveryMode: outcome.recoveryMode, inspection: outcome.inspection },
+                                next: "请用户在恢复对话框中选择动作；或直接调用 zotero_paper recover_binding 并指定 recoveryAction。"
+                            };
+                        }
                         return {
                             summary: `已打开/创建 Note：${itemTitle(item)}`,
-                            data: { itemKey: item.key, ...result },
+                            data: { itemKey: item.key, ...outcome },
                             next: "可继续调用 zotero_paper preview_note_sync 预览回传，再调用 sync_note 写回 Zotero。"
                         };
                     },
                     refresh_metadata: async (a) => {
+                        if (isBatchRequest(a)) {
+                            const batch = await runBatch(a, (item) => refreshMetadataForAgent(item));
+                            return {
+                                summary: `已批量刷新 ${batch.count} 篇文献元数据与首页${batch.failed ? `，失败 ${batch.failed} 篇` : ""}`,
+                                data: batch,
+                                next: batch.failed ? "检查 results 中 ok=false 的项后重试；确认 Zotero 已启动且条目已绑定论文页。" : "元数据与首页已更新；可用 inspect_binding 核对绑定。"
+                            };
+                        }
                         const item = await this.resolveAgentItem(a);
-                        const result = await this.refreshMetadata(item, { notify: false });
-                        if (!result || result.status === "skipped") throw agentFailure("not_found", "无法刷新元数据：条目未绑定论文页或 Zotero 不可用", "请先创建论文页并确认 Zotero 已启动；可调用 zotero_paper open_home 后重试。");
-                        if (result.status === "failed") throw agentFailure("failed", result.error || "刷新元数据失败", "请检查 Zotero 连接后重试。");
+                        const result = await refreshMetadataForAgent(item);
                         return {
                             summary: `已刷新元数据与首页：${itemTitle(item)}`,
-                            data: { itemKey: item.key, ...result },
-                            next: "如需仅刷新首页内容而不拉取 Zotero 最新元数据，可调用 refresh_homepage。"
+                            data: result,
+                            next: "如需仅刷新首页内容而不拉取最新元数据，可调用 refresh_homepage。"
                         };
                     },
                     refresh_homepage: async (a) => {
@@ -2777,31 +2883,71 @@ class ZoteroNotesPlugin extends Plugin {
                     sync_note: async (a) => {
                         const item = await this.resolveAgentItem(a);
                         const binding = requireBinding(item, true);
-                        const preview = await this.prepareNoteSyncPreview(binding, item);
-                        try {
-                            await this.syncNote(item, binding, preview.sanitized?.html || "");
-                        } catch (error) {
-                            if (error?.status === 412) {
-                                throw agentFailure("conflict", "Zotero Note 版本冲突（412），未覆盖远端更新", "请重新 preview_note_sync，合并用户改动后再调用 sync_note。");
-                            }
-                            throw error;
-                        }
-                        binding.noteHash = stableHash(preview.markdown);
-                        await this.saveBinding(binding);
+                        if (typeof this.openNoteSyncPreviewDialog !== "function") throw agentFailure("unavailable", "当前插件版本不支持回传预览确认对话框", "请更新插件后重试。");
+                        const preview = await this.enqueueStrict(() => this.prepareNoteSyncPreview(binding, item));
+                        const pending = this.openNoteSyncPreviewDialog(item, binding, preview);
+                        if (pending && typeof pending.catch === "function") pending.catch(() => {});
+                        const warnings = Array.isArray(preview?.sanitized?.warnings) ? preview.sanitized.warnings : [];
+                        const losses = analyzeFormatLosses(preview?.rawMarkdown || "", preview?.convertedHTML || "");
                         return {
-                            summary: `已回传 Note 到 Zotero：${itemTitle(item)}`,
-                            data: { itemKey: item.key, noteDocId: binding.noteDocId, noteKey: cleanText(binding.noteKey) },
-                            next: "如需继续编辑，可在思源中修改 Note 后再次 preview_note_sync / sync_note。"
+                            status: "awaiting_confirmation",
+                            summary: `已打开回传预览对话框：${itemTitle(item)}，等待用户确认回传`,
+                            data: { itemKey: item.key, noteDocId: binding.noteDocId, noteKey: cleanText(binding.noteKey), warnings, losses, requiresConfirmation: true, confirmationMode: "note-sync-preview" },
+                            next: "请在回传预览对话框检查渲染与格式丢失提示，点击「确认回传」后才会写入 Zotero；取消或关闭则不会回传。"
                         };
                     },
                     auto_sync_notes: async () => {
-                        const result = await this.autoSyncNotes();
-                        const uploaded = Number(result?.uploaded) || 0;
-                        const failed = Number(result?.failed) || 0;
+                        if (typeof this.openNoteSyncPreviewDialog !== "function" || typeof this.agentAutoSyncEntries !== "function") throw agentFailure("unavailable", "当前插件版本不支持逐篇回传预览确认", "请更新插件后重试。");
+                        const pending = await this.agentAutoSyncEntries();
+                        const entries = Array.isArray(pending?.entries) ? pending.entries : [];
+                        const initialFailed = Number(pending?.failed) || 0;
+                        if (!entries.length) {
+                            return {
+                                summary: initialFailed ? `没有待回传的 Note，另有 ${initialFailed} 篇读取失败` : "没有需要回传的 Note（内容与上次回传一致）",
+                                data: { changed: 0, uploaded: 0, failed: initialFailed, itemKeys: [] },
+                                next: initialFailed ? "检查读取失败的 Note 文档后重试。" : "所有已绑定 Note 均已与 Zotero 同步。"
+                            };
+                        }
+                        const first = entries[0];
+                        let firstPreview;
+                        try {
+                            firstPreview = await this.enqueueStrict(() => this.prepareNoteSyncPreview(first.binding, first.item));
+                        } catch (error) {
+                            throw agentFailure("failed", `无法生成回传预览：${errorMessage(error)}`, "请确认 Note 文档可读取后重试。");
+                        }
+                        const run = (async () => {
+                            let uploaded = 0;
+                            let failed = initialFailed;
+                            for (let index = 0; index < entries.length; index += 1) {
+                                const entry = entries[index];
+                                let preview = index === 0 ? firstPreview : null;
+                                if (!preview) {
+                                    try {
+                                        preview = await this.enqueueStrict(() => this.prepareNoteSyncPreview(entry.binding, entry.item));
+                                    } catch {
+                                        failed += 1;
+                                        continue;
+                                    }
+                                }
+                                let outcome;
+                                try {
+                                    outcome = await this.openNoteSyncPreviewDialog(entry.item, entry.binding, preview);
+                                } catch {
+                                    failed += 1;
+                                    continue;
+                                }
+                                if (outcome?.status === "synced") uploaded += 1;
+                                else if (outcome?.status === "failed") failed += 1;
+                                else return { status: "cancelled", uploaded, failed, remaining: entries.length - index - 1 };
+                            }
+                            return { status: uploaded || failed ? "completed" : "unchanged", uploaded, failed };
+                        })();
+                        if (run && typeof run.catch === "function") run.catch(() => {});
                         return {
-                            summary: `自动回传完成：上传 ${uploaded} 篇${failed ? `，失败 ${failed} 篇` : ""}`,
-                            data: result && typeof result === "object" ? result : { uploaded, failed },
-                            next: failed ? "检查失败条目是否为 412 冲突或 Zotero 不可达，修复后重试。" : "自动回传检查已完成。"
+                            status: "awaiting_confirmation",
+                            summary: `已打开回传预览对话框（共 ${entries.length} 篇 Note 有改动，将逐篇确认回传），等待用户确认`,
+                            data: { itemKeys: entries.map((entry) => entry.item.key), count: entries.length, requiresConfirmation: true, confirmationMode: "note-sync-preview" },
+                            next: "请在回传预览对话框检查渲染与格式丢失提示后点击「确认回传」；每篇确认后才会写入 Zotero，取消当前对话框会停止后续回传。"
                         };
                     },
                     apply_default_tags: async (a) => {
@@ -3487,7 +3633,7 @@ class ZoteroNotesPlugin extends Plugin {
                 (args) => this.runAgentCapability("zotero_reading", actions, {
                     get_state: async (a) => {
                         const item = await this.resolveAgentItem(a);
-                        const state = await this.refreshReadingState(item.key);
+                        const state = await this.refreshReadingState(item.key, { persist: false });
                         const binding = this.bindings?.[this.bindingKey(item.key)];
                         return {
                             summary: `阅读状态：${stateSummary(state)}`,
@@ -3524,7 +3670,7 @@ class ZoteroNotesPlugin extends Plugin {
                     },
                     refresh_state: async (a) => {
                         const item = await this.resolveAgentItem(a);
-                        const state = await this.refreshReadingState(item.key);
+                        const state = await this.refreshReadingState(item.key, { persist: false });
                         return {
                             summary: `已从文档属性刷新阅读状态：${stateSummary(state)}`,
                             data: { itemKey: item.key, title: itemTitle(item), state, statusLabel: this.readStatusLabel(state) },
@@ -4138,7 +4284,7 @@ class ZoteroNotesPlugin extends Plugin {
     }
 
     agentSettingsCapabilitySpecs() {
-        const actions = ["get", "list_options", "update"];
+        const actions = ["get", "list_options", "update", "complete_onboarding"];
         const properties = {
             action: { type: "string", enum: actions, description: actions.join(" | ") },
             patch: { type: "object", additionalProperties: true, description: "Settings patch: field key -> new value. Only plugin setting fields are allowed; see zotero_settings list_options." }
@@ -4242,7 +4388,7 @@ class ZoteroNotesPlugin extends Plugin {
             this.agentCapabilitySpec(
                 "zotero_settings",
                 "Plugin settings",
-                "Read and update plugin settings: get current settings, list_options (tabs/fields/options + notebooks), update validated patch fields (notebook, rootName, attachmentImportDir, sync/writing/translation/related settings). Does not accept secret values; only secret variable names are stored. UI entry points are open_settings/open_secrets/open_environment_check/open_onboarding/open_binding_issues in zotero_ui; paper libraries are managed by zotero_libraries.",
+                "Read and update plugin settings: get current settings, list_options (tabs/fields/options + notebooks), update validated patch fields (notebook, rootName, attachmentImportDir, sync/writing/translation/related settings), complete_onboarding (mark the onboarding guide as completed so it is not shown again; same effect as the guide's finish/skip button). Does not accept secret values; only secret variable names are stored. UI entry points are open_settings/open_secrets/open_environment_check/open_onboarding/open_binding_issues in zotero_ui; paper libraries are managed by zotero_libraries.",
                 { properties, required: ["action"] },
                 (args) => this.runAgentCapability("zotero_settings", actions, {
                     get: async () => ({
@@ -4276,6 +4422,14 @@ class ZoteroNotesPlugin extends Plugin {
                             summary: `共 ${tabs.length} 组设置，${notebooks.length} 个可用笔记本`,
                             data: { tabs, notebooks, notebooksError, settings: { ...(this.settings || {}) }, libraries: Array.isArray(this.settings?.paperLibraries) ? this.settings.paperLibraries : [...DEFAULT_SETTINGS.paperLibraries], defaultPaperLibrary: cleanText(this.settings?.defaultPaperLibrary) || DEFAULT_SETTINGS.defaultPaperLibrary },
                             next: "把要修改的字段放入 patch 调用 update；notebook 使用 notebooks 中的 id。"
+                        };
+                    },
+                    complete_onboarding: async () => {
+                        const updated = await this.updateSettings({ onboardingCompleted: true });
+                        return {
+                            summary: "已把使用引导标记为已完成，之后不再自动弹出",
+                            data: { onboardingCompleted: updated?.onboardingCompleted !== false },
+                            next: "如需再次查看引导，可调用 zotero_ui open_onboarding（只打开对话框，不改此标记）。"
                         };
                     },
                     update: async (a) => {
@@ -4580,8 +4734,8 @@ class ZoteroNotesPlugin extends Plugin {
                     required: ["papers"]
                 },
                 async (args) => {
-                    if (!Array.isArray(args?.papers) || args.papers.length > 50) {
-                        throw agentFailure("invalid_args", "papers must be an array of at most 50 items", "请传入 1–50 篇论文，每篇至少包含 title。");
+                    if (!Array.isArray(args?.papers) || !args.papers.length || args.papers.length > 50) {
+                        throw agentFailure("invalid_args", "papers must be an array of 1–50 items", "请传入 1–50 篇论文，每篇至少包含 title。");
                     }
                     args.papers.forEach((paper, index) => {
                         if (!paper || typeof paper !== "object" || Array.isArray(paper)) throw agentFailure("invalid_args", `papers[${index}] 必须是对象`);
@@ -5022,6 +5176,32 @@ class ZoteroNotesPlugin extends Plugin {
             showMessage(`${this.t("autoSyncDone")} · ${uploaded} ✓${failed ? ` · ${failed} ✗` : ""}`, 6000);
         }
         return { status: uploaded || failed ? "completed" : "unchanged", uploaded, failed };
+    }
+
+    async agentAutoSyncEntries() {
+        const entries = [];
+        let failed = 0;
+        if (!this.library?.serverID) return { entries, failed };
+        try {
+            await this.zoteroPage(`${USER_PREFIX}/items?limit=1`);
+        } catch {
+            throw agentFailure("failed", "无法连接 Zotero，未生成回传预览", "请确认 Zotero 已启动并启用本地 API 后重试。");
+        }
+        for (const binding of Object.values(this.bindings || {})) {
+            if (!binding?.noteDocId || binding.serverID !== this.library.serverID || binding.stale) continue;
+            const item = (this.library.items || []).find((candidate) => candidate.key === binding.itemKey);
+            if (!item) continue;
+            try {
+                const exported = String(await this.request("/api/lute/copyStdMarkdown", { id: binding.noteDocId }) || "");
+                const markdown = prepareNoteMarkdown(exported, { stripTitle: itemTitle(item) });
+                if (stableHash(markdown) === binding.noteHash) continue;
+                entries.push({ item, binding });
+            } catch (error) {
+                if (error?.name === "AbortError") throw error;
+                failed += 1;
+            }
+        }
+        return { entries, failed };
     }
 
     async migrateBindings() {
@@ -6229,6 +6409,7 @@ class ZoteroNotesPlugin extends Plugin {
         // 文档属性上没有任何阅读状态时，缓存里也不该留一条空记录：
         // 只是打开对话框回读一次就往私有存储写一条「未设置」，是无意义写入。
         if (!fromAttrs.status && fromAttrs.progress === null) {
+            if (options.persist === false) return { status: "", progress: null, updatedAt: 0 };
             if (!(key in current)) return this.readStateFor(itemKey, options.serverID);
             const { [key]: removed, ...rest } = current;
             this.readingState = rest;
@@ -6236,6 +6417,7 @@ class ZoteroNotesPlugin extends Plugin {
             return this.readStateFor(itemKey, options.serverID);
         }
         const next = { ...fromAttrs, updatedAt: Date.now() };
+        if (options.persist === false) return next;
         this.readingState = { ...current, [key]: next };
         await this.saveData("reading-state.json", this.readingState);
         return next;
@@ -6518,7 +6700,7 @@ class ZoteroNotesPlugin extends Plugin {
         number?.addEventListener("change", () => syncProgress(number.value));
         // 属性才是准绳：单条设置时按文档属性回读一次，避免缓存与属性不一致。
         if (itemKeys.length === 1) {
-            this.refreshReadingState(itemKeys[0]).then((state) => {
+            this.refreshReadingState(itemKeys[0], options.persist === false ? { persist: false } : {}).then((state) => {
                 if (closed) return;
                 if (statusSelect) statusSelect.value = state.status || "";
                 syncProgress(state.progress === null ? 0 : state.progress);
@@ -7009,8 +7191,10 @@ class ZoteroNotesPlugin extends Plugin {
         const note = await inspect(binding.noteDocId);
         let parentPath = parent.exists ? await this.request("/api/filetree/getHPathByID", { id: binding.parentDocId }) : binding.path;
         if (!parentPath) {
-            const root = await this.ensureRoot();
-            parentPath = `${root.path}/${safeDocumentTitle(itemTitle(item), item.key)}`;
+            // 只是巡检路径，不在这里创建根文档，避免只读检查产生写入。
+            if (!cleanText(this.settings?.notebook)) throw new Error(this.t("selectNotebook"));
+            const rootName = safeDocumentTitle(this.settings?.rootName || "Zotero", "root");
+            parentPath = `/${rootName}/${safeDocumentTitle(itemTitle(item), item.key)}`;
         }
         let candidateParentId = parent.exists ? binding.parentDocId : "";
         let parentAttrs = parent.attrs;
@@ -9511,11 +9695,10 @@ class ZoteroNotesPlugin extends Plugin {
         return { rawMarkdown, markdown, convertedHTML: converted?.html || "", sanitized };
     }
 
-    async previewNoteSync(item) {
-        const binding = this.bindings[this.bindingKey(item.key)];
-        if (!binding?.noteDocId) throw new Error(this.t("openParentFirst"));
-        // 导出与转换放进队列串行执行；对话框本身不占用队列，否则用户确认期间其它操作全部卡住。
-        const { rawMarkdown, markdown, convertedHTML, sanitized } = await this.enqueueStrict(() => this.prepareNoteSyncPreview(binding, item));
+    openNoteSyncPreviewDialog(item, binding, preview) {
+        const { rawMarkdown = "", markdown = "", convertedHTML = "", sanitized = { html: "", warnings: [] } } = preview || {};
+        const warningList = Array.isArray(sanitized.warnings) ? sanitized.warnings : [];
+        const safeHTML = sanitized.html || "";
         return new Promise((resolve) => {
         let settled = false;
         const settle = (status) => {
@@ -9532,9 +9715,9 @@ class ZoteroNotesPlugin extends Plugin {
         });
         this.prepareDialog(dialog);
         const render = dialog.element.querySelector(".siyuan-plugin-zotero-notes__render");
-        render.innerHTML = sanitized.html;
+        render.innerHTML = safeHTML;
         const warnings = dialog.element.querySelector(".siyuan-plugin-zotero-notes__warnings");
-        const messages = [...sanitized.warnings];
+        const messages = [...warningList];
         if (!markdown.trim()) messages.unshift(this.t("emptyNote"));
         warnings.textContent = messages.join("\n");
         const lossBox = dialog.element.querySelector(".siyuan-plugin-zotero-notes__losses");
@@ -9556,7 +9739,7 @@ class ZoteroNotesPlugin extends Plugin {
             try {
                 // 真正的回传写入仍然走队列，保证与其它操作串行；对话框等待期间不占队列。
                 await this.enqueueStrict(async () => {
-                    await this.syncNote(item, binding, sanitized.html);
+                    await this.syncNote(item, binding, safeHTML);
                     binding.noteHash = stableHash(markdown);
                     await this.saveBinding(binding);
                 });
@@ -9572,6 +9755,14 @@ class ZoteroNotesPlugin extends Plugin {
             }
         });
         });
+    }
+
+    async previewNoteSync(item) {
+        const binding = this.bindings[this.bindingKey(item.key)];
+        if (!binding?.noteDocId) throw new Error(this.t("openParentFirst"));
+        // 导出与转换放进队列串行执行；对话框本身不占用队列，否则用户确认期间其它操作全部卡住。
+        const preview = await this.enqueueStrict(() => this.prepareNoteSyncPreview(binding, item));
+        return this.openNoteSyncPreviewDialog(item, binding, preview);
     }
 
     async syncNote(item, binding, sanitizedHTML) {
