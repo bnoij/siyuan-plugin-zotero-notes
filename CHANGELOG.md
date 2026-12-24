@@ -1,12 +1,28 @@
 # 更新日志 / Changelog
 
+## 0.8.0（2026-12-24）
+
+本版本把插件完整接入思源智能体，并补充逐项能力对照表与自动化测试；`npm run check` 585 通过。
+
+### 新增
+
+- **智能体全量接入**：Agent 能力从 4 个扩展到 18 个（4 个核心能力 + 14 个按 action 分发的领域能力，共 111 个 action），覆盖文库查询与自检、界面入口与 Zotero 链接、论文与绑定、条目编辑/删除、附件导入、相关文献、阅读状态、引用、导出、导入、文献库、设置与使用引导、翻译队列与研究导入队列；定位支持条目 key、DOI、标题、docId 与当前绑定/Dock 选中项，多候选返回候选列表。
+- **确认策略按真实写行为分级**：按真实写行为声明 `effects` / `actionEffects`——只读 action 直接执行（免宿主确认）；写 action 由宿主弹出「拒绝 / 确认执行 / 会话允许」确认卡片；永久删除、覆盖写入、覆盖导入保留插件强二次确认对话框，智能体只发起并等待用户在界面确认；`sync_note` / `auto_sync_notes` 复用回传预览 → 确认回传对话框（自动回传逐篇确认）；`open_paper_database` / `open_intake_dialog` 打开时本身即写入（创建/同步数据库文档与属性视图、刷新文库缓存并写 `lastIntakeTime` 基线）。
+- **只读路径收紧**：`zotero_reading get_state` / `refresh_state` 使用 `persist:false` 不写缓存；`zotero_ui open_dock` 跳过阅读进度同步；`zotero_paper inspect_binding` 不再创建根文档。
+- **批量与新增动作**：`open_home` / `open_note` / `refresh_metadata` 支持 `items` / `itemKeys` 批量；新增 `zotero_ui open_zotero_link` 与 `zotero_settings complete_onboarding`。
+- **外部网络请求说明**：`zotero_import lookup` / `import_identifier` 与翻译类 action 会发起外部网络请求，但没有声明 `dataEgress`，宿主不会因此弹确认；是否确认只由 action 的 `localWrite` 声明决定。
+- **文档与测试**：新增 `docs/agent-capabilities.md` 逐项对照表（能力、参数、效果、确认策略、三类验证与边界）与 `tests/agent-capabilities.test.js` 等配套自动化测试。
+
+### 说明
+
+- `index.js` 的代码版本串 `PLUGIN_VERSION` 沿用 `0.6.9`（仅用于翻译服务请求头）；`plugin.json` 版本号为 `0.8.0`。
+
 ## 0.7.0（2026-12-23）
 
 本版本把 0.6.9 之后整批新功能合并发布，并重写 README（功能特性、图文使用教程、设置项表、常见问题与已知限制）。
 
 ### 新增
 
-- **智能体完整能力接入**：Agent 能力从 4 个扩展到 18 个（4 个核心能力 + 14 个按 action 分发的领域能力，共 111 个 action），覆盖文库查询与自检、界面入口与 Zotero 链接、论文与绑定、条目编辑/删除、附件导入、相关文献、阅读状态、引用、导出、导入、文献库、设置与使用引导、翻译队列与研究导入队列；定位支持条目 key、DOI、标题、docId 与当前绑定/Dock 选中项，多候选返回候选列表；按真实写行为声明 `effects` / `actionEffects`（只读 action 免确认，写 action 恢复宿主「确认执行」闸门；`open_paper_database` / `open_intake_dialog` 打开即写入，`lookup` / `import_identifier` 与翻译类 action 发起外部网络请求但未声明 `dataEgress`，宿主不因此弹确认）；破坏性操作（永久删除、覆盖写入、覆盖导入）保留插件强二次确认对话框，`sync_note` / `auto_sync_notes` 复用回传预览 → 确认回传对话框（自动回传逐篇确认）；`open_home` / `open_note` / `refresh_metadata` 支持批量；新增 `zotero_ui open_zotero_link` 与 `zotero_settings complete_onboarding`；新增 `docs/agent-capabilities.md` 逐项对照表与配套自动化测试（`npm run check` 585 通过）。
 - **Dock 三按钮与单选列表**：底部固定「打开首页 / 打开笔记 / 更多」三个按钮，列表改为单选高亮；「更多」菜单集中 14 项条目级操作，新增「资源页」「编辑条目…」「删除条目…」。
 - **论文首页、笔记页与自定义模板**：论文首页默认模板与自定义模板（元数据表、附件表、阅读状态、刷新/编辑入口等占位符，附件循环 `{{range attachments}}`）；笔记页模板支持占位符、标签循环与 `{{if}}` 条件块；模板不执行 JavaScript，未知占位符安全留空；打开首页自动刷新。
 - **附件导入思源与导入台账**：按条目 key 将 Zotero 文件附件导入 `data/assets/zotero/`（可改导入目录，带越界校验）；`attachment-ledger.json` 记录哈希与资源路径，实现未变化跳过、Zotero 侧更新覆盖、思源侧缺失补回；译稿先存为 Zotero 子附件再一起进入思源；首页附件表显示大小、页数、导入状态与双向链接。

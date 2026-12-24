@@ -4,7 +4,7 @@
 
 - 能力总数：**18**；可调用 action 合计：**111**（4 个独立能力 + 14 个按 action 分发的领域能力，共 107 个领域 action）。
 - 验证宿主：思源笔记 3.9.0 桌面端，在隔离工作区副本中以隐藏窗口方式验证（不占用前台键鼠，不触碰真实 Zotero 文库数据）。
-- 插件代码版本串：`0.6.9`（`plugin.json` 为 `0.7.0`，本次未改版本号）。
+- 插件代码版本串：`0.6.9`（仅用于翻译服务请求头；`plugin.json` 版本号为 `0.8.0`）。
 - 自动化测试：`npm run check` → **585 通过 / 0 失败**（其中 `tests/agent-capabilities.test.js` 26 项，另在 reading-state、dock-focus、recovery 补充 4 项）。
 - 部署文件：`data/plugins/siyuan-plugin-zotero-notes/index.js`，SHA-256 `527FC95D78F4775656192EE5A5F7AB7EB15188F5371424C92342C16B618B97E2`，769,442 字节。
 
