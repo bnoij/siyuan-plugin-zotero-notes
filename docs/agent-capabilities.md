@@ -16,7 +16,7 @@
 - 能力的界面位置：**设置 → 人工智能 → 能力 → 设置**，分组标题为「前端 · 插件 · Zotero 笔记」。本次在真实思源中核对该分组下 18 条全部可见且处于启用状态（面板计数显示「已选择：61/61」，分组标题 + 18 条完整截图见 `agent-capability-list-zotero-full.png`）。
 - 效果按真实写行为声明，采用「能力级 `effects` + 领域能力逐 action 的 `actionEffects`」：
   - 4 个核心能力（`ensure_papers`、`write_documents`、`refresh_library`、`translate_paper`）没有 `action` 参数：`effects = { localRead: true, localWrite: true }`，不提供 `actionEffects`。
-  - 14 个领域能力全部提供 `actionEffects`，覆盖其全部 107 个 action：只读 action 为 `{ localRead: true }`，写数据 action 为 `{ localRead: true, localWrite: true }`；全部 action 均不声明 `dataEgress` / `externalCost`。
+  - 14 个领域能力全部提供 `actionEffects`，覆盖其全部 107 个 action：只读 action 为 `{ localRead: true }`，写数据 action 为 `{ localRead: true, localWrite: true }`；全部 action 均不声明 `dataEgress` / `externalCost`。需要如实说明：`zotero_import lookup` / `import_identifier` 与翻译类 action（`translate_paper`、`zotero_translation environment` / `submit`）会发起外部网络请求（Crossref / arXiv 元数据检索、PDF2zh Server 或 pdf2zh CLI 的翻译服务访问）；由于没有声明 `dataEgress`，宿主不会因这些外部网络请求弹出额外确认，是否确认仍只由 action 的 `localWrite` 声明决定（本轮未改代码，仅如实记录）。
   - 能力级 `effects.localWrite` 按是否包含写 action 设置：`zotero_workflow` 两个 action 均只读，故为 `{ localRead: true, localWrite: false }`；其余 13 个领域能力均含写 action，为 `{ localRead: true, localWrite: true }`。
 - 宿主内核规则：插件浏览器能力只有显式声明只读时才免「确认执行」；写数据 action 声明 `localWrite` 后，宿主恢复确认闸门（智能体对话中显示「拒绝 / 确认执行 / 会话允许」，并展示「读取本地数据 / 将修改本地数据」与调用参数）。
 - 为避免「名义只读、实际写数据」的偏差，只读路径已按真实行为收紧：
@@ -59,7 +59,7 @@
 | `refresh_library` | 整个能力 | 有 | 无 | 只更新文库缓存，不写 Zotero/思源正文 |
 | `translate_paper` | 整个能力 | 有 | 无 | 仅提交翻译任务，可用 cancel 取消，不覆盖原附件 |
 | `zotero_library` | `export_statistics_csv` | 有 | 无 | 写统计 CSV 到插件存储目录，可重新导出 |
-| `zotero_ui` | `open_paper_database`、`open_intake_dialog` | 有 | 无 | 打开/创建论文数据库或一键入库对话框，实际写入由用户在对话框内完成 |
+| `zotero_ui` | `open_paper_database`、`open_intake_dialog` | 有 | 无 | 打开动作本身即会写入，不是由用户在对话框内完成写入：`open_paper_database` 确保根文档并创建/同步论文数据库文档与属性视图（写文档与块属性）；`open_intake_dialog` 打开前先刷新文库缓存并写 `lastIntakeTime` 基线（只有存在候选时才弹出一键入库对话框，候选导入仍需用户在对话框内确认） |
 | `zotero_paper` | `open_home`、`open_note`、`refresh_metadata`、`refresh_homepage`、`recover_binding`、`apply_default_tags`、`apply_default_tags_all` | 有 | 无 | 写思源首页/笔记页、绑定或 Zotero 标签；内容可在文档与界面复核 |
 | `zotero_paper` | `sync_note` | 有 | **有**（回传预览 → 确认回传） | 复用界面回传预览对话框；确认前不写 Zotero，取消不写 |
 | `zotero_paper` | `auto_sync_notes` | 有 | **有**（逐篇回传预览 → 确认回传） | 按顺序为每篇改动 Note 打开回传预览；取消当前篇或关闭对话框即停止后续 |
@@ -83,7 +83,7 @@
 
 | 分类 | 含义 | 本次覆盖 |
 | --- | --- | --- |
-| A · 智能体实机触发 | 在真实思源的智能体面板里用自然语言提问，由内置模型自行选择并调用插件能力 | 当前版本 2 轮自然语言：只读设置问题触发 `zotero_settings get/list_options`（2 次调用，免确认）；写请求触发宿主确认并点击拒绝（0 次执行、设置未变）（见 6.3） |
+| A · 智能体实机触发 | 在真实思源的智能体面板里用自然语言提问，由内置模型自行选择并调用插件能力 | 当前版本 2 轮自然语言：只读设置问题触发 `zotero_settings get`（1 次调用，`ok=true`，未出现宿主确认）；写请求触发宿主确认并点击拒绝（0 次能力调用、回读设置未变）（见 6.3 与 `agent-a-checks.json`） |
 | B · 宿主调用路径 | 在真实思源渲染进程内按宿主同款步骤验证：能力注册表 lookup（`nR`）→ 策略检查（`KO`）→ `handler(args, app)` | 18 个能力、33 次调用全部走通，另补充新增/批量 action 宿主检查（见 6.4、6.5） |
 | C · 需用户自己试 | 依赖真实 Zotero 10+ 本地 API、pdf2zh/8890 服务、本地 PDF 或必须在界面上点确认的操作 | 见 6.7 清单 |
 
@@ -108,7 +108,7 @@
 | 13 | 导出文档或引用文献 | `zotero_export` | `action` + `format`（文档：`markdown`/`docx`/`latex`；引用：`gbt`/`apa`/`ieee`/`bibtex`/`biblatex`/`typst`/`latex`）+ `docId?` | 自动化 ✅；宿主 ✅ `document`（markdown）成功（返回演示文件名与内容长度）；`citations` 对无引用文档返回 `not_found`；docx/latex 需 C |
 | 14 | 导入文献、标识符检索、PDF 元数据 | `zotero_import` | `action` + `source?` / `papers?` / `identifier?` / `path?` / `title?` / `duplicateAction?`（6 个 action） | 自动化 ✅；宿主 ✅ `parse_data` 成功；检索/入库/PDF 需 C |
 | 15 | 文献库列表、创建、默认库、数据库同步、一键入库 | `zotero_libraries` | `action` + `name?` / `library?` / `keys?` / 定位 / `items` / `itemKeys`（8 个 action） | 自动化 ✅；宿主 ✅ `list` 成功（1 个文献库）；其余需 C |
-| 16 | 读取与更新插件设置、完成使用引导 | `zotero_settings` | `action` + `patch?`（4 个 action） | 自动化 ✅；宿主 ✅ `get`、`list_options`、`complete_onboarding` 成功；`update` 由实机自然语言触发宿主确认并拒绝（未写入）；真实更新需 C |
+| 16 | 读取与更新插件设置、完成使用引导 | `zotero_settings` | `action` + `patch?`（4 个 action） | 自动化 ✅；宿主 ✅ `get`、`list_options`、`complete_onboarding` 成功；`update` 由实机自然语言触发宿主确认并拒绝（0 次能力调用、回读设置未变，见 6.3 与 `agent-a-checks.json`）；真实更新需 C |
 | 17 | 翻译环境、队列状态、提交与取消 | `zotero_translation` | `action` + 定位 / `items` / `itemKeys` / `mode?`（5 个 action） | 自动化 ✅；宿主 ✅ `status`、`environment` 成功；真实翻译队列需 C |
 | 18 | 研究导入队列只读查看 | `zotero_workflow` | `action` + `directory?`（`pending`/`processing`/`completed`/`failed`）（2 个 action） | 自动化 ✅；宿主 ✅ `status` 成功；能力级只读（`localWrite=false`），队列由插件每 2 秒后台处理（未暴露执行入口） |
 
@@ -147,7 +147,7 @@
 
 - 用户操作：把单篇论文 PDF 翻译为独立译稿附件（条目菜单/Dock「翻译」）。
 - 参数：定位（`itemKey`/`doi`/`title`/`docId` 或当前绑定文档、Dock 选中项）；`mode` 必填（`mono` / `dual`）。
-- 效果：`effects = { localRead: true, localWrite: true }`，宿主确认有，插件内确认无（可用 `zotero_translation cancel` 取消）。
+- 效果：`effects = { localRead: true, localWrite: true }`，宿主确认有，插件内确认无（可用 `zotero_translation cancel` 取消）。会发起外部网络请求（PDF2zh Server 或 pdf2zh CLI 的翻译服务访问），但未声明 `dataEgress`，宿主不因此弹额外确认。
 - 验证方式与结果：自动化覆盖非法 `mode`、缺 `mode`、不存在条目；宿主调用路径（B）对不存在条目返回 `not_found`（不进入翻译队列）；成功翻译需本机 pdf2zh CLI 或本机 8890 PDF2zh Server 与密钥变量，归 C。
 
 ### 4.5 `zotero_library`（8 个 action）
@@ -191,9 +191,9 @@
 | `open_move_library_dialog` | 打开移动文献库对话框 | 定位 | 只读 | 自动化 ✅（无绑定条目 `not_found`） |
 | `open_library_manager` | 打开文献库管理 | 无 | 只读 | 自动化 ✅ |
 | `open_statistics_dialog` | 打开统计面板 | 无 | 只读 | 自动化 ✅ |
-| `open_paper_database` | 打开/创建论文数据库 | `name?` | 写（localWrite） | 自动化 ✅；宿主未单独调（宿主确认由写 action 声明覆盖） |
+| `open_paper_database` | 打开/创建论文数据库并同步数据库行 | `name?` | 写（localWrite） | 自动化 ✅；宿主未单独调（宿主确认由写 action 声明覆盖）；打开本身即写入：确保根文档、缺库时创建数据库文档与属性视图、同步已绑定论文并写块属性 |
 | `open_annotation_picker` | 打开标注选择器 | 定位（条目需有标注） | 只读 | 自动化 ✅（有标注成功 / 无标注 `not_found`） |
-| `open_intake_dialog` | 打开一键入库对话框 | 无 | 写（localWrite） | 自动化 ✅（返回候选数量摘要）；宿主未单独调 |
+| `open_intake_dialog` | 刷新文库并打开一键入库对话框 | 无 | 写（localWrite） | 自动化 ✅（返回候选数量摘要）；宿主未单独调；打开本身即写入：刷新文库缓存并写 `lastIntakeTime` 基线，仅当有候选时才弹出对话框，候选导入需用户在对话框内确认 |
 | `open_zotero_link` | 在 Zotero 中打开该链接（右键 Zotero 链接入口） | `href`（必填，必须 `zotero://` 开头） | 只读 | 自动化 ✅（成功返回 `awaiting_user_action`，缺参/非 zotero scheme `invalid_args`，打开失败/抛错 `failed`）；宿主检查 ✅（stub `window.open` 捕获，`allowed=true`、`ok=true`、`opened=true`、`openCalled=1`、未真实唤起 Zotero，结果见 `new-coverage-host-checks.json`） |
 
 说明：自动化用例用 mock 宿主方法逐项断言 24 个 action 均被分发并调用对应入口，同时覆盖非法 action / 缺参 / 目标不存在 / 宿主方法缺失；真实隐藏窗口中的界面渲染与人工点击归为需用户自己试（C）。
@@ -301,8 +301,8 @@
 | --- | --- | --- | --- | --- |
 | `parse_data` | 解析 CSL-JSON 或 BibTeX 文本 | `source`（必填） | 只读 | 自动化 ✅；宿主 ✅ 成功（解析到 1 篇） |
 | `papers` | 将 CSL 文献对象导入 Zotero | `source?` 或 `papers?` + `duplicateAction?`（`skip`/`merge`/`create`） | 写 | 自动化 ✅；真实写 Zotero 需 C |
-| `lookup` | 按 DOI/arXiv/ISBN/PMID/PMCID/URL 检索元数据 | `identifier`（必填） | 只读 | 自动化 ✅（mock 网络）；真实网络检索需 C |
-| `import_identifier` | 按标识符检索并导入 | `identifier`（必填）+ `title?` + `duplicateAction?` | 写 | 自动化 ✅；真实写 Zotero 需 C |
+| `lookup` | 按 DOI/arXiv/ISBN/PMID/PMCID/URL 检索元数据 | `identifier`（必填） | 只读 | 自动化 ✅（mock 网络）；真实网络检索需 C；会发起外部网络请求，未声明 `dataEgress`，宿主不因此弹确认 |
+| `import_identifier` | 按标识符检索并导入 | `identifier`（必填）+ `title?` + `duplicateAction?` | 写 | 自动化 ✅；真实写 Zotero 需 C；检索阶段会发起外部网络请求，未声明 `dataEgress`，宿主仅按写 action 弹确认 |
 | `extract_pdf` | 从本地 PDF 提取元数据 | `path`（必填，最大 64 MiB） | 只读 | 自动化 ✅；真实本地 PDF 需 C |
 | `import_pdf` | 提取并导入 PDF | `path`（必填）+ `title?` + `duplicateAction?` | 写 | 自动化 ✅；真实写 Zotero 需 C |
 
@@ -323,18 +323,18 @@
 
 | action | 对应用户操作 | 关键参数 | 效果 | 验证方式与结果 |
 | --- | --- | --- | --- | --- |
-| `get` | 读取当前设置（不返回密钥值） | 无 | 只读 | 自动化 ✅；宿主 ✅ 成功；实机自然语言只读调用免确认（6.3） |
-| `list_options` | 列出可选值（笔记本、样式等） | 无 | 只读 | 自动化 ✅；宿主 ✅ 成功（6 组设置，1 个可用笔记本）；实机自然语言只读调用免确认（6.3） |
-| `update` | 更新设置（白名单字段校验） | `patch`（对象，字段类型/范围/枚举/URL/环境变量名校验；不接受密钥值） | 写 | 自动化 ✅（非法字段拒绝、更新后迁移绑定/应用默认标签/重启队列）；实机自然语言写请求触发宿主确认按钮，点击拒绝后未写入（6.3）；成功更新需 C |
+| `get` | 读取当前设置（不返回密钥值） | 无 | 只读 | 自动化 ✅；宿主 ✅ 成功；实机自然语言只读调用（1 次，免确认，见 6.3 与 `agent-a-checks.json`） |
+| `list_options` | 列出可选值（笔记本、样式等） | 无 | 只读 | 自动化 ✅；宿主 ✅ 成功（6 组设置，1 个可用笔记本）；实机自然语言未单独调用（只读 action 免确认） |
+| `update` | 更新设置（白名单字段校验） | `patch`（对象，字段类型/范围/枚举/URL/环境变量名校验；不接受密钥值） | 写 | 自动化 ✅（非法字段拒绝、更新后迁移绑定/应用默认标签/重启队列）；实机自然语言写请求触发宿主确认按钮，点击拒绝后 0 次能力调用、回读设置未变（见 6.3 与 `agent-a-checks.json`）；成功更新需 C |
 | `complete_onboarding` | 把使用引导标记为已完成 | 无 | 写 | 自动化 ✅（写 `onboardingCompleted=true`，保存失败返回 `failed`）；宿主检查 ✅（`allowed=true`、`ok=true`、`status=completed`，结果见 `new-coverage-host-checks.json`） |
 
 ### 4.17 `zotero_translation`（5 个 action）
 
 | action | 对应用户操作 | 关键参数 | 效果 | 验证方式与结果 |
 | --- | --- | --- | --- | --- |
-| `environment` | 翻译环境检查（后端、健康、密钥变量可用性，不回显值） | 无 | 只读 | 自动化 ✅；宿主 ✅ 成功（隔离环境 1 项问题：pdf2zh 可执行文件不可用） |
+| `environment` | 翻译环境检查（后端、健康、密钥变量可用性，不回显值） | 无 | 只读 | 自动化 ✅；宿主 ✅ 成功（隔离环境 1 项问题：pdf2zh 可执行文件不可用）；服务模式下会请求本机 PDF2zh Server 健康检查，未声明 `dataEgress`，宿主不因此弹确认 |
 | `status` | 查看翻译任务状态 | 无 / 定位 / `items` / `itemKeys` | 只读 | 自动化 ✅；宿主 ✅ 成功（当前没有翻译任务） |
-| `submit` | 提交翻译任务（不阻塞） | 定位 / `items` / `itemKeys` + `mode` | 写 | 自动化 ✅；真实队列执行需 C |
+| `submit` | 提交翻译任务（不阻塞） | 定位 / `items` / `itemKeys` + `mode` | 写 | 自动化 ✅；真实队列执行需 C；会发起外部网络请求（PDF2zh Server / pdf2zh CLI），未声明 `dataEgress`，宿主仅按写 action 弹确认 |
 | `cancel` | 取消单个翻译任务 | 定位 | 写 | 自动化 ✅；真实任务需 C |
 | `cancel_all` | 取消全部进行中/排队任务 | 无 | 写 | 自动化 ✅；真实任务需 C |
 
@@ -376,11 +376,12 @@
 在真实思源的智能体面板（右侧 dock，模型 MiniMax-M3.1-Flash）发送自然语言，并通过包装能力表项的 handler 记录实际工具调用与确认状态：
 
 1. **只读请求（免确认）**：「请读取 Zotero 笔记插件设置里的根文档名和引文样式，只读取，不要修改任何设置。」
-   - 工具调用：`zotero_settings get`、`zotero_settings list_options`（monitor 记录 2 次调用，`ok=true`）。
-   - 过程中**未出现**宿主「确认执行」弹窗；智能体直接回答根文档名 `Zotero`、引文样式 `ieee`。
+   - 工具调用：`zotero_settings get`（monitor 记录 1 次调用，`ok=true`、`status=completed`）。
+   - 过程中**未出现**宿主「确认执行」弹窗（等待期间确认按钮为空）；智能体直接回答根文档名 `Zotero`、引文样式 `ieee`。
 2. **写请求（宿主确认闸门恢复）**：「请把 Zotero 笔记插件的根文档名（rootName）改为 ZoteroVerify，只修改这一项设置。」
    - 宿主弹出确认按钮「拒绝 / 确认执行 / 会话允许」，工具卡显示「读取本地数据」「将修改本地数据」与参数 `patch {"rootName":"ZoteroVerify"}`；证据截图 `agent-write-confirm.png`（400×659，仅含确认卡片与通用界面，无真实文库数据）。
-   - 点击「拒绝」后：确认按钮消失，本次未产生能力调用（`calls=0`），重新读取设置确认 `rootName` 仍为 `Zotero`（未写入）。
+   - 点击「拒绝」后：确认按钮消失，本次未产生能力调用（`calls=0`）；重新读取设置回读 `{ ok: true, status: "completed", rootName: "Zotero", citationStyle: "ieee" }`，`rootName` 未写入。
+- 机器回读：上述 2 轮当前版本在隔离思源（隐藏窗口 + `.vs` 工作区副本，部署哈希 `527FC95D…` 与 6.6 一致）中重跑，逐项回读落盘到 `agent-a-checks.json`（已脱敏：只保留能力名、参数、状态、布尔断言与设置值，不落盘真实笔记本 ID 与回答原文），作为「只读请求不弹确认、写请求拒绝后 0 次调用且设置未变」两项的机器回执。
 - 说明：早期版本 3 轮对话截图 `agent-chat-evidence.png` 已脱敏（真实标题、条目键、文库数量与分类名替换为演示数据，聊天区替换为演示回答），仅保留作智能体面板布局参考，不再作为当前版本 A 类结论的依据；当前版本 A 类结论以上述 2 轮为准。
 
 ### 6.4 宿主调用路径逐条验证（B 类）

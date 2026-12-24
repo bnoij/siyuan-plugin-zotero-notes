@@ -159,7 +159,7 @@ Dock「更多」→「资源页」，或命令面板「Zotero 笔记: 资源页�
 ### 14. Agent Actions、研究导入队列与事件
 
 - 对外提供 18 个 Agent 能力、111 个可调用 action（通过宿主 `addAgentCapability` 注册，注册失败不影响插件启动）：4 个核心能力（`ensure_papers`、`write_documents`、`refresh_library`、`translate_paper`）与 14 个领域能力（`zotero_library`、`zotero_ui`、`zotero_paper`、`zotero_item`、`zotero_attachments`、`zotero_related`、`zotero_reading`、`zotero_citations`、`zotero_export`、`zotero_import`、`zotero_libraries`、`zotero_settings`、`zotero_translation`、`zotero_workflow`）。
-- 效果按真实写行为逐 action 声明（核心能力 `effects`，领域能力 `actionEffects`）：只读 action 免宿主确认，写 action 恢复宿主「拒绝 / 确认执行 / 会话允许」确认闸门；永久删除、覆盖写入、覆盖导入另保留插件强二次确认，`sync_note` / `auto_sync_notes` 复用回传预览 → 确认回传（自动回传逐篇确认，取消停止后续）。
+- 效果按真实写行为逐 action 声明（核心能力 `effects`，领域能力 `actionEffects`）：只读 action 免宿主确认，写 action 恢复宿主「拒绝 / 确认执行 / 会话允许」确认闸门；永久删除、覆盖写入、覆盖导入另保留插件强二次确认，`sync_note` / `auto_sync_notes` 复用回传预览 → 确认回传（自动回传逐篇确认，取消停止后续）。另外，`zotero_ui open_paper_database` / `open_intake_dialog` 打开时本身即写入（创建/同步数据库文档与属性视图、写 `lastIntakeTime` 基线），不是由用户在对话框内完成写入；`zotero_import lookup` / `import_identifier` 与翻译类 action 会发起外部网络请求，但未声明 `dataEgress`，宿主不会因此弹确认。
 - `zotero_paper` 的 `open_home` / `open_note` / `refresh_metadata` 支持 `items` / `itemKeys` 批量；`zotero_ui` 新增 `open_zotero_link`，`zotero_settings` 新增 `complete_onboarding`；`write_documents` 支持 `report` / `overwrite` 冲突策略与 `expectedHash`。确认策略逐条说明与完整「用户操作 → 能力名 → 参数 → 效果 → 验证方式与结果」对照表见 [docs/agent-capabilities.md](docs/agent-capabilities.md)。
 - eventBus `GetFromPool` 每次最多返回 200 条简要文献并单独给出 `total`；`Refresh` 触发文库刷新；卸载时清理监听与翻译任务。
 - Kimi Work 可通过插件私有任务目录 `jobs/pending/` 提交任务，插件每 2 秒领取并写入 `completed/` 或 `failed/`；任务文件不含 Zotero 写入密钥。
